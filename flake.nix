@@ -26,8 +26,8 @@
 
         src = pkgs.fetchgit {
           url = "https://aur.archlinux.org/wemeet-bin.git";
-          rev = "ce20a7f39532d2c832c942102145680599143deb";
-          hash = "sha256-Yx8qkKGAGEzRHwIV9e4yyb8xF8KX+eznSqOhWGhN/M4=";
+          rev = "7d9c2819a77ca1aecb6d01e311ec858f50fd906f";
+          hash = "sha256-3/xScqfyqabR4KrQ4l+Uk/l0tcqX6NrJ1h6+TaPrLZw=";
         };
 
         nativeBuildInputs = [ pkgs.pkg-config ];
