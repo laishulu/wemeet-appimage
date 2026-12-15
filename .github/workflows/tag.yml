@@ -43,7 +43,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             RELEASE_TAG="${GITHUB_REF_NAME}"
           else
-            # 截取当前 commit SHA 的前 7 位
+            # Extract the first 7 characters of the current commit SHA
             SHORT_SHA="${GITHUB_SHA::7}"
             RELEASE_TAG="c${SHORT_SHA}"
           fi

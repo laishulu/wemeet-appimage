@@ -97,6 +97,9 @@
           cp -r opt/wemeet/* AppDir/opt/wemeet/
           cp -r usr/share/* AppDir/usr/share/
 
+          # Ensure normal writable permissions inside AppDir (avoids Nix 0444 read-only inheritance)
+          chmod -R u+w AppDir
+
           # Remove bundled libcurl to avoid OpenSSL 1.1 dependency conflict
           rm -f AppDir/opt/wemeet/lib/libcurl.so* || true
 
@@ -115,18 +118,23 @@
           # 2. Bundle fallback Chinese font (wqy-microhei)
           mkdir -p AppDir/usr/share/fonts/truetype/wqy
           cp -r ${pkgs.wqy_microhei}/share/fonts/truetype/* AppDir/usr/share/fonts/truetype/wqy/
+          chmod -R 0644 AppDir/usr/share/fonts/truetype/wqy/*
 
           # 3. Setup desktop integration and icons
           if [ -d "AppDir/opt/wemeet/icons" ]; then
             cp -r AppDir/opt/wemeet/icons AppDir/usr/share/icons || true
+            find AppDir/usr/share/icons -type d -exec chmod 0755 {} +
+            find AppDir/usr/share/icons -type f -exec chmod 0644 {} +
           fi
           install -Dm0644 AppDir/opt/wemeet/wemeet.svg AppDir/usr/share/icons/hicolor/scalable/apps/wemeet.svg
 
+          # Fix .desktop file permissions (0644) and copy directly to root instead of symlinking
+          chmod 0644 AppDir/usr/share/applications/wemeetapp.desktop
           substituteInPlace AppDir/usr/share/applications/wemeetapp.desktop \
             --replace-fail "/opt/wemeet/wemeetapp.sh" "wemeet" \
             --replace-fail "/opt/wemeet/wemeet.svg" "wemeet"
 
-          ln -sf usr/share/applications/wemeetapp.desktop AppDir/wemeetapp.desktop
+          cp -p AppDir/usr/share/applications/wemeetapp.desktop AppDir/wemeetapp.desktop
           ln -sf usr/share/icons/hicolor/scalable/apps/wemeet.svg AppDir/wemeet.svg
           ln -sf wemeet.svg AppDir/.DirIcon
 
@@ -154,6 +162,7 @@
             </match>
           </fontconfig>
           EOF
+          chmod 0644 AppDir/etc/fonts/fonts.conf
 
           # 5. Shim external openers to prevent LD_LIBRARY_PATH / LD_PRELOAD leak to host binaries
           cat << 'EOF' > AppDir/usr/bin/host-opener-shim
@@ -188,7 +197,7 @@
             exit 1
           fi
           EOF
-          chmod +x AppDir/usr/bin/host-opener-shim
+          chmod 0755 AppDir/usr/bin/host-opener-shim
 
           # Hook common URL/file open utilities to the shim
           for cmd in xdg-open kde-open kde-open5 gnome-open gio; do
@@ -250,7 +259,7 @@
           cd "$WEMEET_OPT/bin"
           exec "$WEMEET_OPT/bin/wemeetapp" "$@"
           EOF
-          chmod +x AppDir/AppRun
+          chmod 0755 AppDir/AppRun
 
           # 7. Package AppImage using appimagetool
           install -m755 ${appimagetool} ./appimagetool
