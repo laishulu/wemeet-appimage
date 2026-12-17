@@ -191,8 +191,15 @@
             --replace-fail "/opt/wemeet/wemeet.svg" "wemeet"
 
           cp -p AppDir/usr/share/applications/wemeetapp.desktop AppDir/wemeetapp.desktop
-          ln -sf usr/share/icons/hicolor/scalable/apps/wemeet.svg AppDir/wemeet.svg
-          ln -sf wemeet.svg AppDir/.DirIcon
+          # Keep the root icon and .DirIcon as regular files, not symlinks.
+          # AM install scripts extract them in a retry loop that walks symlink
+          # chains and re-runs the "*.desktop" glob on later iterations; once
+          # the desktop file was moved on the first pass, a symlinked DirIcon
+          # makes the next pass try to mv the unexpanded literal glob and fail
+          # with "mv: cannot stat 'squashfs-root/*.desktop'".
+          cp AppDir/usr/share/icons/hicolor/scalable/apps/wemeet.svg AppDir/wemeet.svg
+          cp AppDir/usr/share/icons/hicolor/scalable/apps/wemeet.svg AppDir/.DirIcon
+          chmod 0644 AppDir/wemeet.svg AppDir/.DirIcon
 
           # 4. Create isolated fonts.conf covering bundled fonts & host fonts
           cat << 'EOF' > AppDir/etc/fonts/fonts.conf
