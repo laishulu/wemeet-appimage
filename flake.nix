@@ -289,7 +289,11 @@
           #   WEMEET_QPA_PLATFORM=auto      (default) native Wayland when usable
           #   WEMEET_QPA_PLATFORM=wayland   force native Wayland
           #   WEMEET_QPA_PLATFORM=xcb       force XWayland
-          # An explicit QT_QPA_PLATFORM=wayland|xcb is honored the same way.
+          # Without WEMEET_QPA_PLATFORM, an explicit QT_QPA_PLATFORM is
+          # honored. Qt also accepts preference lists such as "wayland;xcb"
+          # (common in NixOS/Hyprland sessions), so any value mentioning
+          # Wayland prefers native Wayland when available and otherwise falls
+          # back to xcb.
           wemeet_wayland_available() {
               [ -n "''${WAYLAND_DISPLAY:-}" ] || return 1
               [ -n "''${XDG_RUNTIME_DIR:-}" ] || return 1
@@ -303,26 +307,51 @@
               [ -f "$WEMEET_OPT/lib/libQt5WaylandClient.so.5" ] || return 1
           }
 
-          requested_platform="''${WEMEET_QPA_PLATFORM:-''${QT_QPA_PLATFORM:-auto}}"
-          case "$requested_platform" in
-              wayland|wayland-egl)
-                  platform=wayland
-                  ;;
-              xcb|x11|xcb-egl)
-                  platform=xcb
-                  ;;
-              auto|"")
-                  if wemeet_wayland_available; then
+          if [ -n "''${WEMEET_QPA_PLATFORM:-}" ]; then
+              case "$WEMEET_QPA_PLATFORM" in
+                  wayland|wayland-egl)
                       platform=wayland
-                  else
+                      ;;
+                  xcb|x11|xcb-egl)
                       platform=xcb
-                  fi
-                  ;;
-              *)
-                  # Unknown explicit value: keep the historical XWayland path.
-                  platform=xcb
-                  ;;
-          esac
+                      ;;
+                  auto|"")
+                      if wemeet_wayland_available; then
+                          platform=wayland
+                      else
+                          platform=xcb
+                      fi
+                      ;;
+                  *)
+                      # Unknown explicit value: keep the historical XWayland path.
+                      platform=xcb
+                      ;;
+              esac
+          else
+              case "''${QT_QPA_PLATFORM:-auto}" in
+                  *wayland*)
+                      # Includes fallback lists like "wayland;xcb".
+                      if wemeet_wayland_available; then
+                          platform=wayland
+                      else
+                          platform=xcb
+                      fi
+                      ;;
+                  xcb|x11|xcb-egl|*xcb*|*x11*)
+                      platform=xcb
+                      ;;
+                  ""|auto)
+                      if wemeet_wayland_available; then
+                          platform=wayland
+                      else
+                          platform=xcb
+                      fi
+                      ;;
+                  *)
+                      platform=xcb
+                      ;;
+              esac
+          fi
 
           # --- HiDPI scaling for XWayland (selected above) ----------------
           # Only needed when running through xcb. Hyprland with
