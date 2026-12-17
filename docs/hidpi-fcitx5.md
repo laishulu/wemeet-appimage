@@ -390,6 +390,50 @@ strace -f -e trace=openat ./YourApp 2>&1 | grep -E 'platforminputcontexts|Fcitx5
 - `ldd -r` 在应用自己的 Qt 库环境中未见插件依赖的 Qt 符号缺失（glibc/libstdc++ 等系统库由宿主提供；注意要在 AppDir 的库环境里看，而不是系统环境）；
 - **最终验收仍是人工**：在 Qt 输入框和网页输入框里实际打中文、选词、删除组合串；`QT_IM_MODULE` 与“插件加载成功”只证明到框架层。
 
+### 4.9 让候选窗跟随应用缩放：`FCITX_X11_USE_CLIENT_SIDE_UI=1`
+
+输入法在应用里“能打字”之后，XWayland 下还可能遇到**候选窗太小或位置不对**：fcitx5 默认在 X11 下自己绘制候选窗，而 `force_zero_scaling=true` 时 X11 输入法窗口也是 1x，高分屏上会很小；需要让应用侧的 Qt 插件来绘制（client-side UI），才能跟随应用的 `QT_SCALE_FACTOR` / DPI。
+
+fcitx5 的 `dbusfrontend` 是否向客户端声明 `ClientSideInputPanel` 能力由输入上下文的 display 决定（fcitx5 源码 `src/frontend/dbusfrontend/dbusfrontend.cpp`）：
+
+- 上下文是 `x11:`（XWayland 应用）：默认**不声明** client-side UI 能力；只有 fcitx5 进程环境中 `FCITX_X11_USE_CLIENT_SIDE_UI` 为真值时保留该能力；
+- 上下文是 `wayland:`（原生 Wayland 应用）：默认声明 client-side UI 能力（除非使用 kimpanel + GNOME 的特定组合），与这个环境变量无关。
+
+因此 XWayland 场景下，若要让 bundled fcitx5 Qt 插件渲染候选窗/预编辑文本并跟随应用缩放，需要给 **fcitx5 daemon 的运行环境**加上：
+
+```sh
+export FCITX_X11_USE_CLIENT_SIDE_UI=1
+```
+
+**注意：这个变量由 fcitx5 daemon 读取，必须设置在 fcitx5 进程启动时的环境里，设置在 AppImage/AppRun/应用进程里不会影响已经运行的 fcitx5。**
+
+systemd 用户服务方式（服务名以本机为准，可能是 `fcitx5.service`、`fcitx5-daemon.service` 等）：
+
+```sh
+mkdir -p ~/.config/systemd/user/fcitx5.service.d
+cat > ~/.config/systemd/user/fcitx5.service.d/client-side-ui.conf <<'EOF'
+[Service]
+Environment=FCITX_X11_USE_CLIENT_SIDE_UI=1
+EOF
+systemctl --user daemon-reload
+systemctl --user restart fcitx5.service
+```
+
+如果 fcitx5 由桌面自启动或 shell 启动，则写进会话环境（如 `~/.config/environment.d/90-fcitx5.conf`），重新登录后再启动 fcitx5；仅写入当前 shell 的 `.bashrc` 而 fcitx5 由 systemd 启动时通常不生效。
+
+验证（确认 fcitx5 进程自身拿到了变量）：
+
+```sh
+pid=$(pgrep -u "$(id -u)" -f '(^|/)(\.)?fcitx5(-wrapped)?( |$)')
+tr '\0' '\n' < "/proc/$pid/environ" | grep FCITX_X11_USE_CLIENT_SIDE_UI
+```
+
+注意：
+
+- 修改后需要**重启 fcitx5 和被测应用**；
+- 它会影响所有 X11/XWayland 客户端的 client-side UI 行为；如果某个应用候选窗不显示或显示异常，可取消该变量再排查；
+- 原生 Wayland 下一般不需要设置；如果原生 Wayland 下候选窗仍有问题，先确认客户端确实是 `wayland:` 上下文以及是否使用了 kimpanel 等特殊 UI。
+
 ## 5. 其他工具链速查
 
 | 工具链 | 缩放 | 输入法 |
@@ -424,7 +468,8 @@ strace -f -e trace=openat ./YourApp 2>&1 | grep -E 'platforminputcontexts|Fcitx5
 5. 应用自带 Qt / 清空插件路径时：构建时打包 fcitx5 Qt 插件 + addons + 必要依赖/RPATH，并处理 fcitx4 的 key 冲突。
 6. 检查 Qt 主次版本与 glibc/libstdc++ 兼容性，优先选较老发行版构建的插件包并固定哈希。
 7. 附带许可文本（BSD-3-Clause）到 AppDir。
-8. 验证顺序：**环境变量 → 插件加载 → 逻辑/物理尺寸 → 人工输入测试**；可用 `LD_DEBUG=libs`、`strace`、`hyprctl clients -j` 作为无图形界面/自动化证据，但中文输入最终需人工验收。
+8. XWayland 下若候选窗太小/位置偏移：在 **fcitx5 daemon** 环境设置 `FCITX_X11_USE_CLIENT_SIDE_UI=1`（见 4.9），重启 fcitx5 与应用；不要只设置在 AppImage 进程环境里。
+9. 验证顺序：**环境变量 → 插件加载 → 逻辑/物理尺寸 → 候选窗/输入测试**；可用 `LD_DEBUG=libs`、`strace`、`hyprctl clients -j` 作为无图形界面/自动化证据，但中文输入最终需人工验收。
 
 ## 8. 本仓库实现位置
 
@@ -435,4 +480,5 @@ strace -f -e trace=openat ./YourApp 2>&1 | grep -E 'platforminputcontexts|Fcitx5
 | 平台选择（`WEMEET_QPA_PLATFORM`） | `AppRun` 的 `Qt platform selection` 段 |
 | XWayland 高分屏检测（`WEMEET_UI_SCALE`） | `AppRun` 的 `HiDPI scaling for XWayland` 段 |
 | fcitx5 输入法选择 | `AppRun` 的 `fcitx5 Qt input method` 段 |
+| 候选窗跟随应用缩放（`FCITX_X11_USE_CLIENT_SIDE_UI=1`） | 本文 4.9 节；设置在 fcitx5 daemon 环境，不需要改 AppRun |
 | 验证环境摘要 | 本文第 3.4、4.8 节 |
