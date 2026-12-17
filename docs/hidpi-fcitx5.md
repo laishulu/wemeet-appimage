@@ -10,7 +10,8 @@
 
 | 问题 | 结论 |
 | --- | --- |
-| 4K 屏界面/文字特别小 | 通常是应用以 1x 渲染，不是“分辨率没设对”。Hyprland `xwayland:force_zero_scaling = true` 时合成器不缩放 XWayland 窗口，应用又默认 `QT_SCALE_FACTOR=1`，所以必须在应用侧缩放（`QT_SCALE_FACTOR`），或改走原生 Wayland 让合成器缩放。 |
+| 4K 屏界面/文字特别小 | 通常是应用以 1x 渲染，不是“分辨率没设对”。Hyprland `xwayland:force_zero_scaling = true` 时合成器不缩放 XWayland 窗口，需要在应用侧缩放（推荐 `QT_SCREEN_SCALE_FACTORS`，或让 `Xft.dpi` 触发 Qt 的 DPI 缩放），或改走原生 Wayland 让合成器缩放。注意不要同时启用两套应用侧缩放。 |
+| 设置 `Xft.dpi` 后界面反而过大 | **叠加缩放**：应用启用了 Qt 高 DPI，Qt 会按 `Xft.dpi/96` 推导一个缩放因子（如 192 → 2x）；若再设置 `QT_SCALE_FACTOR=2`，Qt 会把两者相乘（2×2=4x）。应使用 `QT_SCREEN_SCALE_FACTORS`（覆盖 DPI 推导的因子），或只保留其中一种缩放来源。 |
 | fcitx5 在外层浏览器/终端能用，wemeet 里不能 | XWayland 下的 Qt5 应用只认 Qt 平台输入法插件；原生 Wayland 文本输入协议不一定被 Qt 5.15 支持。需要让应用加载 fcitx5 的 Qt 插件，并设置 `QT_IM_MODULE=fcitx5`。 |
 | AppImage 只读、应用自带 Qt | 不能运行时往 AppDir 写插件；必须构建时打包插件及其依赖库，并修 RPATH。 |
 | 能否直接用原生 Wayland | 可以。wemeet 自带 `libqwayland-generic.so`、`libQt5WaylandClient.so.5`，程序内部在 Wayland 会话下会主动设 `QT_QPA_PLATFORM=wayland`。默认优先原生 Wayland，失败时可用 `WEMEET_QPA_PLATFORM=xcb` 强制回退。 |
@@ -23,6 +24,7 @@
 | 桌面 | Hyprland 0.57.2（Wayland 会话） |
 | 显示器 | eDP-1，3840×2160，`scale: 2` |
 | XWayland | `hyprctl getoption xwayland:force_zero_scaling` → `bool: true` |
+| X11 DPI | X 资源数据库中存在 `Xft.dpi: 192`（设置后曾触发叠加缩放） |
 | 会话变量 | `XDG_SESSION_TYPE=wayland`，`WAYLAND_DISPLAY=wayland-1`，`XMODIFIERS=@im=fcitx`，`INPUT_METHOD=fcitx` |
 | 应用 | wemeet 3.26.10.401，Qt 5.15.8（自带 Qt 库与插件），AppImage / 只读 squashfs |
 | 输入法 | fcitx5（参考环境为 5.1.23），`fcitx5-qt` 5.0.3 插件来自 Debian 11 |
@@ -47,11 +49,11 @@ wemeet 打包了完整的 Qt Wayland 插件，且反汇编可见 `WeMeet::InitPl
 
 | 环境 | XWayland 窗口由谁缩放 | 启动器应做什么 |
 | --- | --- | --- |
-| 原生 Wayland（推荐先尝试） | 合成器按输出 scale 缩放 | 不设置 `QT_SCALE_FACTOR`；只需正确设置平台 |
-| Hyprland + `force_zero_scaling = true` 且被迫走 xcb | 合成器不缩放 | 读取聚焦显示器 scale，设置 `QT_SCALE_FACTOR` |
+| 原生 Wayland（推荐先尝试） | 合成器按输出 scale 缩放 | 不额外设置缩放变量；只需正确设置平台 |
+| Hyprland + `force_zero_scaling = true` 且被迫走 xcb | 合成器不缩放 | 读取聚焦显示器 scale，设置 `QT_SCREEN_SCALE_FACTORS`（覆盖 `Xft.dpi` 推导的因子，避免与 `QT_SCALE_FACTOR` 相乘） |
 | Hyprland + `force_zero_scaling = false` 且走 xcb | Hyprland 缩放 | 不要设置，否则双重放大 |
 | 常见 GNOME / KDE / Sway Wayland 下走 xcb | 合成器一般会缩放 | 不要设置，先实测 |
-| 纯 X11 | 无合成器缩放 | 可设 `QT_AUTO_SCREEN_SCALE_FACTOR=1`，或显式 `QT_SCALE_FACTOR` |
+| 纯 X11 | 无合成器缩放 | 可设 `QT_AUTO_SCREEN_SCALE_FACTOR=1`（或在 X 资源里设 `Xft.dpi`），也可显式设置屏幕缩放因子；不要多个来源叠加 |
 
 ### 2.3 平台选择实现
 
@@ -115,7 +117,7 @@ fi
 - 检查内置插件是否存在，避免把没有 Qt Wayland 插件的应用错误地切到 Wayland。
 - 不要把 `QT_QPA_PLATFORM` 简单当作单值比较：NixOS / Hyprland 等会话常导出 `QT_QPA_PLATFORM=wayland;xcb`，只匹配 `wayland` 会让默认路径意外落到 xcb。
 - `WEMEET_XWAYLAND=1` 与官方 `wemeetapp.sh` 的约定一致；wemeet 的 `screen_share` 模块会读取它来区分 X11 截屏和 Wayland Portal 截屏。
-- 原生 Wayland 下不要设置 `QT_SCALE_FACTOR`；`WEMEET_UI_SCALE` 只作为 XWayland 缩放覆盖入口。
+- 原生 Wayland 下不要额外设置 `QT_SCALE_FACTOR` / `QT_SCREEN_SCALE_FACTORS`；`WEMEET_UI_SCALE` 只作为 XWayland 缩放覆盖入口。
 
 ## 3. 高分屏（XWayland）根因与修复
 
@@ -145,7 +147,19 @@ strings -a "$APPDIR/opt/wemeet/lib/libwemeet.so" | grep -i -E 'HighDPI|QT_ENABLE
 
 ### 3.3 缩放实现
 
-仅在 `platform=xcb` 时运行；尊重用户显式设置的 `QT_SCALE_FACTOR` / `QT_SCREEN_SCALE_FACTORS` / `QT_AUTO_SCREEN_SCALE_FACTOR`：
+仅在 `platform=xcb` 时运行；尊重用户显式设置的 `QT_SCALE_FACTOR` / `QT_SCREEN_SCALE_FACTORS` / `QT_AUTO_SCREEN_SCALE_FACTOR`。
+
+**关键：启动器使用 `QT_SCREEN_SCALE_FACTORS`，不是 `QT_SCALE_FACTOR`。**
+
+Qt 5.15 的 `QHighDpiScaling::scaleAndOrigin()` 返回 `m_factor * screenSubfactor(screen)`（见 [qhighdpiscaling.cpp](https://github.com/qt/qtbase/blob/5.15/src/gui/kernel/qhighdpiscaling.cpp)）：
+
+- `QT_SCALE_FACTOR` 设置全局 `m_factor`；
+- `QT_SCREEN_SCALE_FACTORS` 设置每屏因子，会**覆盖** `screenSubfactor()` 中由 DPI 推导的因子（源码注释说明 per-screen factor 优先于 DPI）；
+- 应用启用了高 DPI（wemeet 自己设置 `QT_ENABLE_HIGHDPI_SCALING=1` / `AA_EnableHighDpiScaling`）时，`screenSubfactor` 会用 `QXcbScreen::logicalDpi()` 计算 DPI 因子；而 `Xft.dpi: 192` 会让 `logicalDpi()` 返回 192，192/96 = 2。
+
+所以 **`Xft.dpi: 192` + `QT_SCALE_FACTOR=2` 会叠加成 4x**：Qt 先由 DPI 算出 2x，再乘上 `QT_SCALE_FACTOR` 的 2x。而 `QT_SCREEN_SCALE_FACTORS=2` 会覆盖 DPI 因子，总缩放仍然是 2x，且文字 DPI 的处理与正常高 DPI 一致。
+
+这也是用户设置 `Xft.dpi` 后界面突然“放大过大”的原因。排查时看进程环境里是否同时有 `QT_SCALE_FACTOR` 和 `Xft.dpi`。
 
 ```sh
 wemeet_detect_scale() {
@@ -181,6 +195,23 @@ wemeet_detect_scale() {
     fi
 }
 
+# Qt 的屏幕因子是“每屏列表”：单个值只会作用于第一个 QScreen。
+# 按 Hyprland 监视器数量重复同一因子，保证所有 XWayland 屏幕都覆盖到。
+wemeet_scale_factors() {
+    local scale="$1" n=1 i=0 list=""
+    if [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] && command -v hyprctl >/dev/null 2>&1; then
+        n=$(hyprctl monitors 2>/dev/null | awk '/^Monitor / { n++ } END { print (n > 0 ? n : 1) }')
+        case "$n" in
+            ""|*[!0-9]*) n=1 ;;
+        esac
+    fi
+    while [ "$i" -lt "$n" ]; do
+        list="${list:+$list;}$scale"
+        i=$((i + 1))
+    done
+    printf '%s\n' "$list"
+}
+
 if [ -z "${QT_SCALE_FACTOR:-}${QT_SCREEN_SCALE_FACTORS:-}${QT_AUTO_SCREEN_SCALE_FACTOR:-}" ]; then
     case "${WEMEET_UI_SCALE:-}" in
         off|0) : ;;
@@ -190,15 +221,15 @@ if [ -z "${QT_SCALE_FACTOR:-}${QT_SCREEN_SCALE_FACTORS:-}${QT_AUTO_SCREEN_SCALE_
             if [ "$scale" = "auto-dpi" ]; then
                 export QT_AUTO_SCREEN_SCALE_FACTOR=1
             elif [ -n "$scale" ]; then
-                export QT_SCALE_FACTOR="$scale"
+                export QT_SCREEN_SCALE_FACTORS="$(wemeet_scale_factors "$scale")"
             fi
             ;;
-        *) export QT_SCALE_FACTOR="$WEMEET_UI_SCALE" ;;
+        *) export QT_SCREEN_SCALE_FACTORS="$(wemeet_scale_factors "$WEMEET_UI_SCALE")" ;;
     esac
 fi
 
 # 分数缩放保留原值，避免 Qt 默认四舍五入成整数
-case "${QT_SCALE_FACTOR:-}" in
+case "${QT_SCALE_FACTOR:-}${QT_SCREEN_SCALE_FACTORS:-}" in
     *.*)
         : "${QT_SCALE_FACTOR_ROUNDING_POLICY:=PassThrough}"
         export QT_SCALE_FACTOR_ROUNDING_POLICY
@@ -209,23 +240,27 @@ esac
 注意：
 
 - **必须在清除 `WAYLAND_DISPLAY` / 改写 `XDG_SESSION_TYPE` 之前完成检测**，否则 GNOME/KDE 等 Wayland 会话会被误判为纯 X11。
-- 多显示器不同缩放时，本实现只取启动时聚焦显示器的 scale；更完善可用 `QT_SCREEN_SCALE_FACTORS`（需要把合成器输出名映射到 X11 屏幕名）。
+- 多显示器不同缩放时，本实现只取启动时聚焦显示器的 scale，并重复给所有 Hyprland 监视器对应的屏幕；更完善需要把合成器输出名映射到 X11/Qt 屏幕名。原生 Wayland 没有这个问题。
 - 老配置里可能存过 1x 的超大逻辑窗口尺寸，切换缩放后调整/最大化一次即可。
 - 分数缩放在 Qt5 个别控件上可能有 1px 缝隙，必要时用 `WEMEET_UI_SCALE` 指定整数。
+- `WEMEET_UI_SCALE=off` 只是不添加启动器缩放；如果 `Xft.dpi` 已经设置，Qt 仍会按 DPI 自动缩放（这通常是期望的）。要排除 DPI 影响，需要把 `Xft.dpi` 恢复为 96 或清掉 X 资源。
+- 如果用户在外部显式设置了 `QT_SCALE_FACTOR`，启动器会尊重它、不再设置屏幕因子；此时若同时存在 `Xft.dpi`，两者仍会相乘，应只保留一种缩放来源。
 
 ### 3.4 验证
 
 ```sh
-tr '\0' '\n' < /proc/<PID>/environ | grep -E '^(QT_SCALE_FACTOR|QT_SCALE_FACTOR_ROUNDING_POLICY|QT_AUTO_SCREEN_SCALE_FACTOR|QT_QPA_PLATFORM|WEMEET_XWAYLAND)'
+tr '\0' '\n' < /proc/<PID>/environ | grep -E '^(QT_SCALE_FACTOR|QT_SCREEN_SCALE_FACTORS|QT_SCALE_FACTOR_ROUNDING_POLICY|QT_AUTO_SCREEN_SCALE_FACTOR|QT_QPA_PLATFORM|WEMEET_XWAYLAND)'
 hyprctl clients -j | python3 -c 'import json,sys; [print(c["class"], c["size"], c["xwayland"]) for c in json.load(sys.stdin)]'
 ```
 
-本案例在真实 Hyprland 0.57.2 会话（eDP-1，`scale: 2`，`force_zero_scaling=true`）中的实测：
+本案例在真实 Hyprland 0.57.2 会话（eDP-1，`scale: 2`，`force_zero_scaling=true`，X 资源 `Xft.dpi: 192`）中的实测：
 
-- 默认（会话导出 `QT_QPA_PLATFORM=wayland;xcb`）→ 原生 Wayland：登录窗口 `xwayland=False`，逻辑尺寸 377×669，`grim` 截图为 754×1338 物理像素，文字清晰；启动器环境 **不含** `QT_SCALE_FACTOR`。
-- `WEMEET_QPA_PLATFORM=xcb`（自动检测到 `scale: 2`，设置 `QT_SCALE_FACTOR=2`）→ 窗口 `xwayland=True`，逻辑尺寸同样是 377×669，截图为 754×1338 物理像素，与原生 Wayland 视觉一致；环境含 `WEMEET_XWAYLAND=1`、`QT_IM_MODULE=fcitx5`。
-- 对照 `WEMEET_QPA_PLATFORM=xcb WEMEET_UI_SCALE=off` → 窗口逻辑尺寸 188×334，截图为 376×668 物理像素，约为修正后的 1/4 面积（宽高各 1/2）；说明缩放确实由启动器的 `QT_SCALE_FACTOR` 生效。
-- Xvfb 下额外确认 `libqxcb.so` 与 fcitx5 插件正常加载。
+- 默认（会话导出 `QT_QPA_PLATFORM=wayland;xcb`）→ 原生 Wayland：登录窗口 `xwayland=False`，逻辑尺寸 377×669，`grim` 截图为 754×1338 物理像素，文字清晰；启动器环境不含缩放变量。
+- `WEMEET_QPA_PLATFORM=xcb`（自动检测到 `scale: 2`，设置 `QT_SCREEN_SCALE_FACTORS=2`，不设置 `QT_SCALE_FACTOR`）→ 窗口 `xwayland=True`，逻辑尺寸同样是 377×669，截图为 754×1338 物理像素，与原生 Wayland 视觉一致；环境含 `WEMEET_XWAYLAND=1`、`QT_IM_MODULE=fcitx5`。
+- `WEMEET_QPA_PLATFORM=xcb WEMEET_UI_SCALE=1.5` → 逻辑尺寸 283×502，截图为 566×1004 物理像素，符合 1.5x 覆盖。
+- 修复前行为（同一会话，`Xft.dpi: 192` 且启动器设置 `QT_SCALE_FACTOR=2`）→ 窗口逻辑尺寸被限制到 754×1084，截图为 1508×2168 物理像素，即 2×2=4x 的叠加放大；改用屏幕因子后恢复为 377×669 / 754×1338。
+- `WEMEET_UI_SCALE=off` 且 `Xft.dpi: 192` 时仍为 2x（Qt 自己的 DPI 缩放）；在未设置 `Xft.dpi` 的对照中，off 为 1x（188×334 逻辑 / 376×668 物理），说明启动器只在需要时添加缩放、不会覆盖 Qt 的 DPI 行为。
+- 在 Xvfb（未设置 `Xft.dpi`）下用 mock Hyprland scale=2 验证：`QT_SCREEN_SCALE_FACTORS=2` 同样得到 754×1338 物理像素；并确认 `libqxcb.so` 与 fcitx5 插件正常加载。
 
 以上为登录界面的实测；会议中的网页/视频内容（QtWebEngine）仍需按实际会议场景人工验收。
 
@@ -413,7 +448,7 @@ strace -f -e trace=openat ./YourApp 2>&1 | grep -E 'platforminputcontexts|Fcitx5
 
 ### 4.9 让候选窗跟随应用缩放：`FCITX_X11_USE_CLIENT_SIDE_UI=1`
 
-输入法在应用里“能打字”之后，XWayland 下还可能遇到**候选窗太小或位置不对**：fcitx5 默认在 X11 下自己绘制候选窗，而 `force_zero_scaling=true` 时 X11 输入法窗口也是 1x，高分屏上会很小；需要让应用侧的 Qt 插件来绘制（client-side UI），才能跟随应用的 `QT_SCALE_FACTOR` / DPI。
+输入法在应用里“能打字”之后，XWayland 下还可能遇到**候选窗太小或位置不对**：fcitx5 默认在 X11 下自己绘制候选窗，而 `force_zero_scaling=true` 时 X11 输入法窗口也是 1x，高分屏上会很小；需要让应用侧的 Qt 插件来绘制（client-side UI），才能跟随应用的缩放因子 / DPI。
 
 fcitx5 的 `dbusfrontend` 是否向客户端声明 `ClientSideInputPanel` 能力由输入上下文的 display 决定（fcitx5 源码 `src/frontend/dbusfrontend/dbusfrontend.cpp`）：
 
@@ -460,7 +495,7 @@ tr '\0' '\n' < "/proc/$pid/environ" | grep FCITX_X11_USE_CLIENT_SIDE_UI
 | 工具链 | 缩放 | 输入法 |
 | --- | --- | --- |
 | Qt5/Qt6（X11/XWayland） | `QT_SCALE_FACTOR` / `QT_SCREEN_SCALE_FACTORS` / `QT_AUTO_SCREEN_SCALE_FACTOR`；分数缩放用 `QT_SCALE_FACTOR_ROUNDING_POLICY=PassThrough` | `QT_IM_MODULE=fcitx5` + 对应 Qt 版本的 fcitx5 插件；fcitx4 用 `fcitx` |
-| Qt（原生 Wayland） | 交给合成器；不要重复设置 `QT_SCALE_FACTOR` | 先确认 Qt 的 text-input 协议版本；不支持时仍需自带的 Qt 输入法插件 |
+| Qt（原生 Wayland） | 交给合成器；不要额外设置缩放变量 | 先确认 Qt 的 text-input 协议版本；不支持时仍需自带的 Qt 输入法插件 |
 | GTK 3/4 | `GDK_SCALE`（整数）+ `GDK_DPI_SCALE`；原生 Wayland 由合成器处理 | 原生 Wayland 走 text-input；XWayland 下 fcitx5 GTK 模块或 `GTK_IM_MODULE` |
 | Electron / Chromium | `--force-device-scale-factor=N`，或启用 Ozone Wayland（视版本） | 优先原生 Wayland；XWayland 下依版本/桌面验证 |
 | Java AWT/Swing | `-Dsun.java2d.uiScale=N` | 视框架 |
@@ -470,7 +505,7 @@ tr '\0' '\n' < "/proc/$pid/environ" | grep FCITX_X11_USE_CLIENT_SIDE_UI
 
 ## 6. 已知限制与常见坑
 
-1. **多显示器不同缩放**：本实现用启动时聚焦显示器的 scale 作为全局 `QT_SCALE_FACTOR`；其他显示器不会自动按各自 scale 适配。原生 Wayland 没有这个问题。
+1. **多显示器不同缩放**：本实现取启动时聚焦显示器的 scale，按 Hyprland 监视器数量重复写入 `QT_SCREEN_SCALE_FACTORS`；不同 scale 的显示器不会各自适配。原生 Wayland 没有这个问题。
 2. **应用自身 `qputenv`**：wemeet 会强制 `QT_QPA_PLATFORM=wayland`（Wayland 会话下），也会在非 Wayland 下设 `QT_QUICK_BACKEND=software`。只改环境变量不一定生效，需要逆向/字符串确认并配合清理 `WAYLAND_DISPLAY`、`XDG_SESSION_TYPE`。
 3. **环境继承**：从 desktop 文件、终端、systemd 启动时，`WAYLAND_DISPLAY`、`HYPRLAND_INSTANCE_SIGNATURE`、`DBUS_SESSION_BUS_ADDRESS`、`XDG_RUNTIME_DIR` 可能不完整；检测要允许失败并回退，同时提供显式覆盖。
 4. **只读 AppImage**：所有插件和库都要构建时写入；不要依赖运行时写 AppDir。
@@ -479,18 +514,20 @@ tr '\0' '\n' < "/proc/$pid/environ" | grep FCITX_X11_USE_CLIENT_SIDE_UI
 7. **pgrep 与容器/沙箱**：在 PID namespace 隔离的环境里，`pgrep` 可能看不到宿主会话的 fcitx5，从而误判未运行；这不是普通桌面会话的问题，测试时注意。
 8. **Wayland 会议功能**：原生 Wayland 下窗口和输入法可以工作，但屏幕共享（Portal/PipeWire）、音视频采集等仍要按应用单独验证；可先用 `WEMEET_QPA_PLATFORM=xcb` 回退。
 9. **原生 Wayland 的输入法依赖**：Qt 5.15 应用在 Hyprland 上不能靠 text-input v3，必须使用 Qt 插件；不要因为切到 Wayland 就把输入法插件删掉。
+10. **`Xft.dpi` 与 `QT_SCALE_FACTOR` 叠加**：应用启用 Qt 高 DPI 后，`Xft.dpi: 192` 会提供 2x 的 DPI 因子；再设 `QT_SCALE_FACTOR=2` 会得到 4x。用 `QT_SCREEN_SCALE_FACTORS` 覆盖 DPI 因子，或只保留一种缩放来源。
 
 ## 7. 迁移检查清单
 
 1. 先确认是否可走原生 Wayland：`ls plugins/platforms/`、应用二进制里是否强制 xcb、会话变量；原生 Wayland 下由合成器负责缩放。
-2. 若走 XWayland：确认合成器是否缩放 XWayland（Hyprland 查 `xwayland:force_zero_scaling`），只在“不缩放”时设置应用侧缩放因子。
+2. 若走 XWayland：确认合成器是否缩放 XWayland（Hyprland 查 `xwayland:force_zero_scaling`），只在“不缩放”时设置应用侧缩放因子（优先 `QT_SCREEN_SCALE_FACTORS`）。
 3. 检查应用进程实际环境变量，而不是终端环境；注意 `qputenv` / `qunsetenv`。
 4. 输入法：确认 fcitx5 是否运行、会话变量、`QT_IM_MODULE` 是否为应用实际设置。
 5. 应用自带 Qt / 清空插件路径时：构建时打包 fcitx5 Qt 插件 + addons + 必要依赖/RPATH，并处理 fcitx4 的 key 冲突。
 6. 检查 Qt 主次版本与 glibc/libstdc++ 兼容性，优先选较老发行版构建的插件包并固定哈希。
 7. 附带许可文本（BSD-3-Clause）到 AppDir。
 8. XWayland 下若候选窗太小/位置偏移：在 **fcitx5 daemon** 环境设置 `FCITX_X11_USE_CLIENT_SIDE_UI=1`（见 4.9），重启 fcitx5 与应用；不要只设置在 AppImage 进程环境里。
-9. 验证顺序：**环境变量 → 插件加载 → 逻辑/物理尺寸 → 候选窗/输入测试**；可用 `LD_DEBUG=libs`、`strace`、`hyprctl clients -j` 作为无图形界面/自动化证据，但中文输入最终需人工验收。
+9. 若已经用 `Xft.dpi`（如 192）做 DPI 缩放，避免再设置 `QT_SCALE_FACTOR`；用 `QT_SCREEN_SCALE_FACTORS` 覆盖 DPI 因子或只保留一种缩放来源。
+10. 验证顺序：**环境变量 → 插件加载 → 逻辑/物理尺寸 → 候选窗/输入测试**；可用 `LD_DEBUG=libs`、`strace`、`hyprctl clients -j` 作为无图形界面/自动化证据，但中文输入最终需人工验收。
 
 ## 8. 本仓库实现位置
 

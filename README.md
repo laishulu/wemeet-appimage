@@ -6,12 +6,12 @@
 
 ## 特性
 
-- **高分屏（XWayland）**：Hyprland 开启 `xwayland:force_zero_scaling = true` 时，启动器自动读取当前聚焦显示器的 `scale` 并设置 `QT_SCALE_FACTOR`；分数缩放使用 `PassThrough`。其他 Wayland 合成器不设置，避免二次放大。
+- **高分屏（XWayland）**：Hyprland 开启 `xwayland:force_zero_scaling = true` 时，启动器自动读取当前聚焦显示器的 `scale` 并设置 `QT_SCREEN_SCALE_FACTORS`（覆盖 `Xft.dpi` 推导的 DPI 因子，避免叠加放大）；分数缩放使用 `PassThrough`。其他 Wayland 合成器不设置，避免二次放大。
 - **原生 Wayland**：wemeet 自带 Qt Wayland 平台插件。Wayland 会话中默认优先原生 Wayland，由合成器负责缩放；兼容 `QT_QPA_PLATFORM=wayland;xcb` 这类平台回退列表；可用 `WEMEET_QPA_PLATFORM=xcb` 强制回退 XWayland。
 - **fcitx5 输入法**：AppImage 内置 `fcitx5-qt 5.0.3` 的 Qt5 平台输入法插件与 `libFcitx5Qt5DBusAddons`，并保留/重命名旧的 fcitx4 插件；启动器按会话状态自动选择 `QT_IM_MODULE=fcitx5` 或 `fcitx`。
 - **字体**：内置 `wqy-microhei` 中文字体与独立 `fontconfig` 配置，避免宿主缺字。
 - **宿主命令隔离**：`xdg-open` 等外部打开工具通过 shim 调用宿主版本，避免 `LD_LIBRARY_PATH` / `LD_PRELOAD` 泄漏。
-- **可覆盖**：支持 `WEMEET_UI_SCALE`、`WEMEET_QPA_PLATFORM` 等环境变量，也可直接使用标准的 `QT_SCALE_FACTOR` / `QT_IM_MODULE`。
+- **可覆盖**：支持 `WEMEET_UI_SCALE`、`WEMEET_QPA_PLATFORM` 等环境变量，也可直接使用标准的 `QT_SCREEN_SCALE_FACTORS` / `QT_SCALE_FACTOR` / `QT_IM_MODULE`。
 
 ## 构建
 
@@ -56,10 +56,23 @@ WEMEET_UI_SCALE=off ./result/TencentMeeting-*.AppImage
 | 变量 | 取值 | 说明 |
 | --- | --- | --- |
 | `WEMEET_QPA_PLATFORM` | `auto`（默认）、`wayland`、`xcb` | `auto` 在 Wayland socket 可用且内置 Qt Wayland 插件存在时使用原生 Wayland，否则回退 xcb。未设置时也尊重 `QT_QPA_PLATFORM`（含 `wayland;xcb` 这类列表）。 |
-| `WEMEET_UI_SCALE` | 数字（如 `1.5`）、`auto`、`off` | 仅 XWayland（xcb）路径生效；设置非空值优先于自动检测。原生 Wayland 由合成器缩放，会忽略该变量。 |
+| `WEMEET_UI_SCALE` | 数字（如 `1.5`）、`auto`、`off` | 仅 XWayland（xcb）路径生效；设置非空值优先于自动检测，写入 `QT_SCREEN_SCALE_FACTORS`。`off` 只是不添加启动器缩放，Qt 仍可能按 `Xft.dpi` 自动缩放。原生 Wayland 由合成器缩放，会忽略该变量。 |
 | `QT_SCALE_FACTOR`、`QT_SCREEN_SCALE_FACTORS`、`QT_AUTO_SCREEN_SCALE_FACTOR` | — | 若已在外部设置，启动器不再自动覆盖。分数缩放下启动器会补 `QT_SCALE_FACTOR_ROUNDING_POLICY=PassThrough`。 |
 | `QT_IM_MODULE` | `fcitx5`、`fcitx`、`ibus` 等 | 显式设置（如 `ibus`）会保留；未设置时按 `XMODIFIERS` / `INPUT_METHOD` 和 fcitx5 运行状态自动选择。 |
 | `FCITX_X11_USE_CLIENT_SIDE_UI` | `1` | fcitx5 daemon 的环境变量，让 X11/XWayland 客户端使用客户端绘制的候选窗；见下文。**不是设置在 AppImage/AppRun 里**。 |
+
+### 缩放叠加（`Xft.dpi`）
+
+wemeet 启用了 Qt 高 DPI 缩放，因此当 X 资源里设置了 `Xft.dpi: 192` 时，Qt 会按 `Xft.dpi/96` 自己推导出 2x 的 DPI 缩放因子。如果此时再设置 `QT_SCALE_FACTOR=2`，Qt 会把两者相乘得到 **4x**，表现为界面突然“放大过大”。
+
+启动器为此使用 `QT_SCREEN_SCALE_FACTORS`（Qt 的每屏因子会覆盖 DPI 推导因子），因此 `Xft.dpi: 192` + 自动检测 `scale: 2` 时总缩放仍是 2x。排查时可执行：
+
+```sh
+tr '\0' '\n' < /proc/<PID>/environ | grep -E '^(QT_SCALE_FACTOR|QT_SCREEN_SCALE_FACTORS|QT_AUTO_SCREEN_SCALE_FACTOR)='
+xrdb -query | grep -i Xft.dpi   # 或通过其他方式查看 X 资源
+```
+
+不要同时手动设置 `QT_SCALE_FACTOR` 和 `Xft.dpi`；二者只需要保留一种缩放来源。详见 [docs/hidpi-fcitx5.md](docs/hidpi-fcitx5.md) 第 3.3 节。
 
 ## fcitx5 说明
 
@@ -70,7 +83,7 @@ WEMEET_UI_SCALE=off ./result/TencentMeeting-*.AppImage
 
 ### `FCITX_X11_USE_CLIENT_SIDE_UI=1`：让候选窗跟随应用缩放
 
-XWayland 下即使 `QT_IM_MODULE=fcitx5` 已经能打字，候选窗仍可能很小或位置偏移：fcitx5 默认在 X11 下由自己的进程绘制候选窗，而 `force_zero_scaling=true` 时 X11 输入法窗口同样是 1x。设置 `FCITX_X11_USE_CLIENT_SIDE_UI=1` 后，fcitx5 会对 `x11:` 输入上下文声明 `ClientSideInputPanel` 能力，改由应用侧的 fcitx5 Qt 插件绘制候选窗/预编辑文本，从而跟随应用的 `QT_SCALE_FACTOR` 和 DPI。
+XWayland 下即使 `QT_IM_MODULE=fcitx5` 已经能打字，候选窗仍可能很小或位置偏移：fcitx5 默认在 X11 下由自己的进程绘制候选窗，而 `force_zero_scaling=true` 时 X11 输入法窗口同样是 1x。设置 `FCITX_X11_USE_CLIENT_SIDE_UI=1` 后，fcitx5 会对 `x11:` 输入上下文声明 `ClientSideInputPanel` 能力，改由应用侧的 fcitx5 Qt 插件绘制候选窗/预编辑文本，从而跟随应用的缩放因子和 DPI。
 
 行为（依据 fcitx5 `dbusfrontend`）：
 
@@ -106,7 +119,7 @@ tr '\0' '\n' < "/proc/$pid/environ" | grep FCITX_X11_USE_CLIENT_SIDE_UI
 
 ```sh
 # 应用实际拿到的环境
-tr '\0' '\n' < /proc/<PID>/environ | grep -E '^(QT_SCALE_FACTOR|QT_SCALE_FACTOR_ROUNDING_POLICY|QT_QPA_PLATFORM|QT_IM_MODULE|WEMEET_XWAYLAND|FCITX_X11_USE_CLIENT_SIDE_UI)'
+tr '\0' '\n' < /proc/<PID>/environ | grep -E '^(QT_SCALE_FACTOR|QT_SCREEN_SCALE_FACTORS|QT_SCALE_FACTOR_ROUNDING_POLICY|QT_QPA_PLATFORM|QT_IM_MODULE|WEMEET_XWAYLAND|FCITX_X11_USE_CLIENT_SIDE_UI)'
 
 # 实际加载的 Qt 平台/输入法插件（部分应用会吞掉 QT_DEBUG_PLUGINS 输出）
 LD_DEBUG=libs ./result/TencentMeeting-*.AppImage 2>&1 | grep -E 'calling init:.*(platforms|platforminputcontexts|Fcitx5)'
@@ -115,15 +128,16 @@ LD_DEBUG=libs ./result/TencentMeeting-*.AppImage 2>&1 | grep -E 'calling init:.*
 hyprctl clients -j | python3 -c 'import json,sys; [print(c["class"], c["title"], c["size"], "xwayland=", c["xwayland"]) for c in json.load(sys.stdin)]'
 ```
 
-在真实 Hyprland（eDP-1，`scale: 2`，`force_zero_scaling=true`）上的登录窗口实测：
+在真实 Hyprland（eDP-1，`scale: 2`，`force_zero_scaling=true`，`Xft.dpi: 192`）上的登录窗口实测：
 
 | 模式 | 窗口逻辑尺寸 | `grim` 物理像素 | `xwayland` |
 | --- | --- | --- | --- |
 | 默认（原生 Wayland） | 377×669 | 754×1338 | `False` |
-| `WEMEET_QPA_PLATFORM=xcb`（自动 `QT_SCALE_FACTOR=2`） | 377×669 | 754×1338 | `True` |
-| `WEMEET_QPA_PLATFORM=xcb WEMEET_UI_SCALE=off`（对照） | 188×334 | 376×668 | `True` |
+| `WEMEET_QPA_PLATFORM=xcb`（自动 `QT_SCREEN_SCALE_FACTORS=2`） | 377×669 | 754×1338 | `True` |
+| `WEMEET_QPA_PLATFORM=xcb WEMEET_UI_SCALE=1.5` | 283×502 | 566×1004 | `True` |
+| 修复前：`xcb` + `Xft.dpi: 192` + `QT_SCALE_FACTOR=2` | 754×1084（被屏幕限制） | 1508×2168 | `True` |
 
-两种模式显示尺寸一致且文字清晰；关闭缩放时宽高各缩小一半，说明 XWayland 下的缩放由启动器生效。以上为登录界面实测，会议内网页/视频内容仍需实际会议验收。
+两种正常模式显示尺寸一致且文字清晰；修复前因 `QT_SCALE_FACTOR` 与 `Xft.dpi` 推导的因子相乘，窗口宽高变为 2 倍（4x 缩放）。`WEMEET_UI_SCALE=off` 只是不添加启动器缩放：在 `Xft.dpi: 192` 下 Qt 仍会按 DPI 自动 2x；未设置 `Xft.dpi` 的对照中 off 为 1x（188×334 / 376×668）。以上为登录界面实测，会议内网页/视频内容仍需实际会议验收。
 
 更多细节（根因、完整脚本、插件打包、key 冲突、工具链速查、已知限制与迁移清单）见 [docs/hidpi-fcitx5.md](docs/hidpi-fcitx5.md)。
 
@@ -138,7 +152,8 @@ hyprctl clients -j | python3 -c 'import json,sys; [print(c["class"], c["title"],
 
 ## 已知限制
 
-- 多显示器混合缩放下，XWayland 路径使用启动时聚焦显示器的单一 `QT_SCALE_FACTOR`；原生 Wayland 无此限制。
+- 多显示器混合缩放下，XWayland 路径使用启动时聚焦显示器的 scale，并按监视器数量重复写入 `QT_SCREEN_SCALE_FACTORS`；不同 scale 的显示器不会各自适配。原生 Wayland 无此限制。
+- `Xft.dpi` 与 `QT_SCALE_FACTOR` 会叠加（如 192 + 2 = 4x）；启动器已改用屏幕因子避免；如果你在外部手动设置了 `QT_SCALE_FACTOR`，启动器会尊重它，此时不要再同时依赖 `Xft.dpi`。
 - 原生 Wayland 尚需按实际会议功能验证（屏幕共享 Portal、音视频等）；遇到问题可用 `WEMEET_QPA_PLATFORM=xcb` 回退。
 - 原生 Wayland 下输入法仍依赖打包的 Qt 插件（原因见上）。
 - 真实中文输入和会议功能需人工验收。

@@ -397,11 +397,37 @@
                   fi
               }
 
+              # Qt's per-screen factor list: repeat the chosen scale for every
+              # Hyprland monitor so all XWayland screens are covered (a single
+              # value would only apply to the first QScreen).
+              wemeet_scale_factors() {
+                  local scale="$1" n=1 i=0 list=""
+                  if [ -n "''${HYPRLAND_INSTANCE_SIGNATURE:-}" ] && command -v hyprctl >/dev/null 2>&1; then
+                      n=$(hyprctl monitors 2>/dev/null | awk '/^Monitor / { n++ } END { print (n > 0 ? n : 1) }')
+                      case "$n" in
+                          ""|*[!0-9]*) n=1 ;;
+                      esac
+                  fi
+                  while [ "$i" -lt "$n" ]; do
+                      list="''${list:+$list;}$scale"
+                      i=$((i + 1))
+                  done
+                  printf '%s\n' "$list"
+              }
+
               # Explicit user/session settings always win. WEMEET_UI_SCALE lets
               # a user override for mixed-scaling multi-monitor setups:
-              #   1.5   force QT_SCALE_FACTOR=1.5
+              #   1.5   force a 1.5 screen scale factor
               #   off   disable app-side scaling
               #   auto  let Qt compute the scale from the screen DPI
+              #
+              # Use QT_SCREEN_SCALE_FACTORS, not QT_SCALE_FACTOR. wemeet enables
+              # Qt high-DPI scaling, so when Xft.dpi is set (e.g. 192) Qt already
+              # derives a pixel-density factor (192/96 = 2). QT_SCALE_FACTOR is
+              # multiplied with that factor (2 * 2 = 4 => double-scaled UI),
+              # whereas Qt's per-screen factor overrides the DPI-derived factor
+              # (QHighDpiScaling::screenSubfactor), keeping the intended scale
+              # regardless of Xft.dpi.
               if [ -z "''${QT_SCALE_FACTOR:-}''${QT_SCREEN_SCALE_FACTORS:-}''${QT_AUTO_SCREEN_SCALE_FACTOR:-}" ]; then
                   case "''${WEMEET_UI_SCALE:-}" in
                       off|0) : ;;
@@ -411,14 +437,15 @@
                           if [ "$scale" = "auto-dpi" ]; then
                               export QT_AUTO_SCREEN_SCALE_FACTOR=1
                           elif [ -n "$scale" ]; then
-                              export QT_SCALE_FACTOR="$scale"
+                              export QT_SCREEN_SCALE_FACTORS="$(wemeet_scale_factors "$scale")"
                           fi
                           ;;
-                      *) export QT_SCALE_FACTOR="$WEMEET_UI_SCALE" ;;
+                      *) export QT_SCREEN_SCALE_FACTORS="$(wemeet_scale_factors "$WEMEET_UI_SCALE")" ;;
                   esac
               fi
-              # Qt rounds fractional scale factors by default; keep the exact value.
-              case "''${QT_SCALE_FACTOR:-}" in
+              # Qt rounds fractional DPI-derived factors by default; keep the
+              # exact value for fractional overrides and Xft.dpi-based scaling.
+              case "''${QT_SCALE_FACTOR:-}''${QT_SCREEN_SCALE_FACTORS:-}" in
                   *.*)
                       : "''${QT_SCALE_FACTOR_ROUNDING_POLICY:=PassThrough}"
                       export QT_SCALE_FACTOR_ROUNDING_POLICY
