@@ -65,6 +65,25 @@
         hash = "sha256-6MEWnEr2bDGE1+4RBxPUvgS+/mcfo1jiwVke6EBVOwM=";
       };
 
+      # fcitx5's Qt5 platform input context plugin. wemeet ships its own Qt
+      # 5.15.8 and plugins (and forces QT_PLUGIN_PATH to its AppDir), so the
+      # system fcitx5 plugin cannot be injected: bundle it into the AppDir.
+      # Use the Debian 11 (bullseye) build of fcitx5-qt 5.0.3: it only needs
+      # GLIBC 2.14 / GLIBCXX 3.4.20 and Qt 5.15, which keeps it portable to
+      # target hosts while matching the Qt 5.15 ABI wemeet is built against.
+      fcitx5Qt5 = {
+        plugin = pkgs.fetchurl {
+          name = "fcitx5-frontend-qt5_5.0.3-1_amd64.deb";
+          url = "https://deb.debian.org/debian/pool/main/f/fcitx5-qt/fcitx5-frontend-qt5_5.0.3-1_amd64.deb";
+          hash = "sha256-H/4ET/MwtvWrN0y2wltqhjE/GUkE6GqYURb1uD0o6h0=";
+        };
+        dbusAddons = pkgs.fetchurl {
+          name = "libfcitx5-qt1_5.0.3-1_amd64.deb";
+          url = "https://deb.debian.org/debian/pool/main/f/fcitx5-qt/libfcitx5-qt1_5.0.3-1_amd64.deb";
+          hash = "sha256-6crb7yJ04KOFO8+4DsDumA9QrZWqZeJ1iWCo7f2nRSQ=";
+        };
+      };
+
       appimage = pkgs.stdenvNoCC.mkDerivation {
         pname = "wemeet-appimage";
         version = wemeetConfig.version;
@@ -76,6 +95,7 @@
           xz
           file
           zsync
+          patchelf
         ];
 
         dontPatchELF = true;
@@ -105,6 +125,42 @@
 
           # Inject compiled AUR wrapper library
           cp ${libwemeetwrap}/lib/libwemeetwrap.so AppDir/opt/wemeet/lib/
+
+          # 1b. Bundle fcitx5's Qt5 platform input context plugin (Qt 5.15 ABI)
+          mkdir -p fcitx5-extract/plugin fcitx5-extract/addons
+          (cd fcitx5-extract/plugin && ar x ${fcitx5Qt5.plugin} && tar -xf data.tar.xz)
+          (cd fcitx5-extract/addons && ar x ${fcitx5Qt5.dbusAddons} && tar -xf data.tar.xz)
+
+          install -Dm0755 \
+            fcitx5-extract/plugin/usr/lib/x86_64-linux-gnu/qt5/plugins/platforminputcontexts/libfcitx5platforminputcontextplugin.so \
+            AppDir/opt/wemeet/plugins/platforminputcontexts/libfcitx5platforminputcontextplugin.so
+          install -Dm0755 \
+            fcitx5-extract/addons/usr/lib/x86_64-linux-gnu/libFcitx5Qt5DBusAddons.so.5.0.3 \
+            AppDir/opt/wemeet/lib/libFcitx5Qt5DBusAddons.so.5.0.3
+          ln -sf libFcitx5Qt5DBusAddons.so.5.0.3 AppDir/opt/wemeet/lib/libFcitx5Qt5DBusAddons.so.1
+
+          # The fcitx5 plugin registers both "fcitx" and "fcitx5" keys; the
+          # bundled fcitx4 plugin only registers "fcitx", and QFactoryLoader
+          # picks the first match in filename order. Rename fcitx4 so both
+          # coexist: libfcitx4... sorts before libfcitx5..., giving
+          #   QT_IM_MODULE=fcitx  -> fcitx4 plugin (fcitx4 users)
+          #   QT_IM_MODULE=fcitx5 -> fcitx5 plugin (fcitx5 users)
+          if [ -f AppDir/opt/wemeet/plugins/platforminputcontexts/libfcitxplatforminputcontextplugin.so ]; then
+            mv AppDir/opt/wemeet/plugins/platforminputcontexts/libfcitxplatforminputcontextplugin.so \
+               AppDir/opt/wemeet/plugins/platforminputcontexts/libfcitx4platforminputcontextplugin.so
+          fi
+
+          # Resolve libFcitx5Qt5DBusAddons.so.1 from the app's own lib dir.
+          patchelf --set-rpath '$ORIGIN:$ORIGIN/../../lib' \
+            AppDir/opt/wemeet/plugins/platforminputcontexts/libfcitx5platforminputcontextplugin.so
+          patchelf --set-rpath '$ORIGIN' \
+            AppDir/opt/wemeet/lib/libFcitx5Qt5DBusAddons.so.5.0.3
+
+          # fcitx5-qt's platforminputcontext/dbusaddons are BSD-3-Clause:
+          # keep the copyright notice and license text with the binaries.
+          install -Dm0644 \
+            fcitx5-extract/plugin/usr/share/doc/fcitx5-frontend-qt5/copyright \
+            AppDir/usr/share/licenses/fcitx5-qt/copyright
 
           # Critical fix: Coroutine register context restoration assembly bug on modern glibc
           echo -ne '\x49\x83\xfc\x00' | dd of=AppDir/opt/wemeet/lib/libwemeet_base.so bs=1 seek=$((0x94c833)) conv=notrunc
@@ -223,12 +279,179 @@
           export FONTCONFIG_FILE="$APPDIR/etc/fonts/fonts.conf"
           export FONTCONFIG_PATH="$APPDIR/etc/fonts"
 
-          # Display backend compatibility
-          export XDG_SESSION_TYPE=x11
-          export QT_QPA_PLATFORM=xcb
-          unset WAYLAND_DISPLAY
+          # --- Qt platform selection: native Wayland or XWayland ----------
+          # wemeet ships Qt Wayland platform plugins, and its own
+          # InitPlatformEnv() picks "wayland" whenever XDG_SESSION_TYPE is
+          # wayland or WAYLAND_DISPLAY is set (it overwrites QT_QPA_PLATFORM).
+          # So preferring native Wayland means leaving those variables in
+          # place; forcing XWayland means clearing them, as wemeetapp.sh does.
+          # Selection:
+          #   WEMEET_QPA_PLATFORM=auto      (default) native Wayland when usable
+          #   WEMEET_QPA_PLATFORM=wayland   force native Wayland
+          #   WEMEET_QPA_PLATFORM=xcb       force XWayland
+          # An explicit QT_QPA_PLATFORM=wayland|xcb is honored the same way.
+          wemeet_wayland_available() {
+              [ -n "''${WAYLAND_DISPLAY:-}" ] || return 1
+              [ -n "''${XDG_RUNTIME_DIR:-}" ] || return 1
+              local socket
+              case "$WAYLAND_DISPLAY" in
+                  /*) socket="$WAYLAND_DISPLAY" ;;
+                  *) socket="''${XDG_RUNTIME_DIR}/$WAYLAND_DISPLAY" ;;
+              esac
+              [ -S "$socket" ] || return 1
+              [ -f "$WEMEET_OPT/plugins/platforms/libqwayland-generic.so" ] || return 1
+              [ -f "$WEMEET_OPT/lib/libQt5WaylandClient.so.5" ] || return 1
+          }
+
+          requested_platform="''${WEMEET_QPA_PLATFORM:-''${QT_QPA_PLATFORM:-auto}}"
+          case "$requested_platform" in
+              wayland|wayland-egl)
+                  platform=wayland
+                  ;;
+              xcb|x11|xcb-egl)
+                  platform=xcb
+                  ;;
+              auto|"")
+                  if wemeet_wayland_available; then
+                      platform=wayland
+                  else
+                      platform=xcb
+                  fi
+                  ;;
+              *)
+                  # Unknown explicit value: keep the historical XWayland path.
+                  platform=xcb
+                  ;;
+          esac
+
+          # --- HiDPI scaling for XWayland (selected above) ----------------
+          # Only needed when running through xcb. Hyprland with
+          # xwayland:force_zero_scaling=true does not scale XWayland windows,
+          # and Qt's xcb backend defaults to a devicePixelRatio of 1, so UI and
+          # web content render at 1x. In that case apply the compositor's scale
+          # inside the app. Other Wayland compositors (GNOME/KDE/Sway) scale
+          # XWayland themselves, so never set a factor there: that would
+          # double-scale. Native Wayland is scaled by the compositor and needs
+          # none of this.
+          if [ "$platform" = "xcb" ]; then
+              wemeet_detect_scale() {
+                  if [ -n "''${HYPRLAND_INSTANCE_SIGNATURE:-}" ] && command -v hyprctl >/dev/null 2>&1; then
+                      zero_scaling=$(hyprctl getoption xwayland:force_zero_scaling 2>/dev/null \
+                          | awk '/^bool:/ { print $2; exit }')
+                      if [ "$zero_scaling" = "true" ]; then
+                          hyprctl monitors 2>/dev/null | awk '
+                              /^Monitor / {
+                                  if (have) {
+                                      if (focused && focused_scale == "") focused_scale = scale
+                                      else if (first_scale == "" && scale != "") first_scale = scale
+                                  }
+                                  have = 1; scale = ""; focused = 0; next
+                              }
+                              /^[[:space:]]*scale:/ { scale = $2 }
+                              /^[[:space:]]*focused:/ { focused = ($2 == "yes") }
+                              END {
+                                  if (have) {
+                                      if (focused && focused_scale == "") focused_scale = scale
+                                      else if (first_scale == "" && scale != "") first_scale = scale
+                                  }
+                                  if (focused_scale != "") print focused_scale
+                                  else if (first_scale != "") print first_scale
+                              }
+                          '
+                      fi
+                      return 0
+                  fi
+                  # Pure X11 session. Checked before WAYLAND_DISPLAY is unset
+                  # below so a Wayland session is never mistaken for X11.
+                  if [ -z "''${WAYLAND_DISPLAY:-}" ] && [ "''${XDG_SESSION_TYPE:-}" != "wayland" ]; then
+                      echo "auto-dpi"
+                  fi
+              }
+
+              # Explicit user/session settings always win. WEMEET_UI_SCALE lets
+              # a user override for mixed-scaling multi-monitor setups:
+              #   1.5   force QT_SCALE_FACTOR=1.5
+              #   off   disable app-side scaling
+              #   auto  let Qt compute the scale from the screen DPI
+              if [ -z "''${QT_SCALE_FACTOR:-}''${QT_SCREEN_SCALE_FACTORS:-}''${QT_AUTO_SCREEN_SCALE_FACTOR:-}" ]; then
+                  case "''${WEMEET_UI_SCALE:-}" in
+                      off|0) : ;;
+                      auto|auto-dpi) export QT_AUTO_SCREEN_SCALE_FACTOR=1 ;;
+                      "")
+                          scale=$(wemeet_detect_scale)
+                          if [ "$scale" = "auto-dpi" ]; then
+                              export QT_AUTO_SCREEN_SCALE_FACTOR=1
+                          elif [ -n "$scale" ]; then
+                              export QT_SCALE_FACTOR="$scale"
+                          fi
+                          ;;
+                      *) export QT_SCALE_FACTOR="$WEMEET_UI_SCALE" ;;
+                  esac
+              fi
+              # Qt rounds fractional scale factors by default; keep the exact value.
+              case "''${QT_SCALE_FACTOR:-}" in
+                  *.*)
+                      : "''${QT_SCALE_FACTOR_ROUNDING_POLICY:=PassThrough}"
+                      export QT_SCALE_FACTOR_ROUNDING_POLICY
+                      ;;
+              esac
+          fi
+
+          # Apply the selected backend. wemeet sets QT_QUICK_BACKEND=software
+          # when it is not on Wayland, so keep that path unchanged for xcb.
+          if [ "$platform" = "wayland" ]; then
+              export XDG_SESSION_TYPE=wayland
+              export QT_QPA_PLATFORM=wayland
+              unset WEMEET_XWAYLAND
+          else
+              export XDG_SESSION_TYPE=x11
+              export QT_QPA_PLATFORM=xcb
+              unset WAYLAND_DISPLAY
+              export WEMEET_XWAYLAND=1
+          fi
           export QT_STYLE_OVERRIDE=fusion
           export IBUS_USE_PORTAL=1
+
+          # --- fcitx5 Qt input method -------------------------------------
+          # Qt apps get input methods through a Qt platform input context. On
+          # Wayland, Qt 5.15.8's client supports only zwp_text_input_v2, while
+          # compositors such as Hyprland expose v1/v3, so wemeet needs the
+          # bundled fcitx5 Qt plugin on both xcb and native Wayland (verified
+          # to initialize under both; D-Bus connection to fcitx5 was verified
+          # in the xcb case).
+          wemeet_fcitx5_running() {
+              if command -v pgrep >/dev/null 2>&1; then
+                  # Match the executable name, not comm: distro/Nix wrappers
+                  # may rename it (e.g. .fcitx5-wrapped). Restrict to this
+                  # user so another user's fcitx5 is not mistaken for ours.
+                  pgrep -u "$(id -u)" -f '(^|/)(\.)?fcitx5(-wrapped)?( |$)' >/dev/null 2>&1
+              elif command -v fcitx5-remote >/dev/null 2>&1; then
+                  fcitx5-remote -n >/dev/null 2>&1
+              else
+                  return 1
+              fi
+          }
+
+          # Respect an explicit QT_IM_MODULE (e.g. ibus); only map fcitx/fcitx5
+          # and sessions that advertise fcitx via XMODIFIERS/INPUT_METHOD.
+          case "''${QT_IM_MODULE:-}" in
+              fcitx|fcitx5)
+                  if wemeet_fcitx5_running; then
+                      export QT_IM_MODULE=fcitx5
+                  fi
+                  ;;
+              "")
+                  case "''${XMODIFIERS:-}:''${INPUT_METHOD:-}" in
+                      *@im=fcitx*|*:fcitx|*:fcitx5)
+                          if wemeet_fcitx5_running; then
+                              export QT_IM_MODULE=fcitx5
+                          else
+                              export QT_IM_MODULE=fcitx
+                          fi
+                          ;;
+                  esac
+                  ;;
+          esac
 
           # DRI drivers for hardware acceleration
           export LIBGL_DRIVERS_PATH="/run/opengl-driver/lib/dri:/usr/lib/x86_64-linux-gnu/dri:/usr/lib64/dri:/usr/lib/dri''${LIBGL_DRIVERS_PATH:+:$LIBGL_DRIVERS_PATH}"
