@@ -286,21 +286,31 @@
           export FONTCONFIG_FILE="$APPDIR/etc/fonts/fonts.conf"
           export FONTCONFIG_PATH="$APPDIR/etc/fonts"
 
-          # --- Qt platform selection: native Wayland or XWayland ----------
+          # --- Qt platform selection: XWayland by default -----------------
           # wemeet ships Qt Wayland platform plugins, and its own
           # InitPlatformEnv() picks "wayland" whenever XDG_SESSION_TYPE is
           # wayland or WAYLAND_DISPLAY is set (it overwrites QT_QPA_PLATFORM).
-          # So preferring native Wayland means leaving those variables in
-          # place; forcing XWayland means clearing them, as wemeetapp.sh does.
+          # So choosing XWayland means clearing both variables, as the
+          # official wemeetapp.sh does.
+          #
+          # Do NOT default to native Wayland: wemeet's X11 helpers in
+          # libui_framework.so / libwemeet_migration.so call
+          # QX11Info::display() unconditionally. Under the Wayland QPA that
+          # returns the Wayland display pointer instead of an Xlib Display*,
+          # which is then passed to Xlib; clicking "Quick Meeting" (which
+          # calls XSetInputFocus via x_utils::SetWindowInputFocus) crashes
+          # with SIGSEGV. The official wemeetapp.sh therefore forces xcb on
+          # Wayland. Native Wayland is kept only as an explicit, experimental
+          # opt-in.
+          #
           # Selection:
-          #   WEMEET_QPA_PLATFORM=auto      (default) native Wayland when usable
-          #   WEMEET_QPA_PLATFORM=wayland   force native Wayland
+          #   WEMEET_QPA_PLATFORM=auto      (default) XWayland/xcb
           #   WEMEET_QPA_PLATFORM=xcb       force XWayland
-          # Without WEMEET_QPA_PLATFORM, an explicit QT_QPA_PLATFORM is
-          # honored. Qt also accepts preference lists such as "wayland;xcb"
-          # (common in NixOS/Hyprland sessions), so any value mentioning
-          # Wayland prefers native Wayland when available and otherwise falls
-          # back to xcb.
+          #   WEMEET_QPA_PLATFORM=wayland   native Wayland (experimental;
+          #                                 known to crash on Quick Meeting)
+          # QT_QPA_PLATFORM is intentionally ignored: Wayland sessions often
+          # export "wayland;xcb", and wemeet has no fallback after a crash, so
+          # prefer xcb instead of the Wayland entry.
           wemeet_wayland_available() {
               [ -n "''${WAYLAND_DISPLAY:-}" ] || return 1
               [ -n "''${XDG_RUNTIME_DIR:-}" ] || return 1
@@ -314,51 +324,15 @@
               [ -f "$WEMEET_OPT/lib/libQt5WaylandClient.so.5" ] || return 1
           }
 
-          if [ -n "''${WEMEET_QPA_PLATFORM:-}" ]; then
-              case "$WEMEET_QPA_PLATFORM" in
-                  wayland|wayland-egl)
+          platform=xcb
+          case "''${WEMEET_QPA_PLATFORM:-}" in
+              wayland|wayland-egl)
+                  if wemeet_wayland_available; then
                       platform=wayland
-                      ;;
-                  xcb|x11|xcb-egl)
-                      platform=xcb
-                      ;;
-                  auto|"")
-                      if wemeet_wayland_available; then
-                          platform=wayland
-                      else
-                          platform=xcb
-                      fi
-                      ;;
-                  *)
-                      # Unknown explicit value: keep the historical XWayland path.
-                      platform=xcb
-                      ;;
-              esac
-          else
-              case "''${QT_QPA_PLATFORM:-auto}" in
-                  *wayland*)
-                      # Includes fallback lists like "wayland;xcb".
-                      if wemeet_wayland_available; then
-                          platform=wayland
-                      else
-                          platform=xcb
-                      fi
-                      ;;
-                  xcb|x11|xcb-egl|*xcb*|*x11*)
-                      platform=xcb
-                      ;;
-                  ""|auto)
-                      if wemeet_wayland_available; then
-                          platform=wayland
-                      else
-                          platform=xcb
-                      fi
-                      ;;
-                  *)
-                      platform=xcb
-                      ;;
-              esac
-          fi
+                      echo "wemeet-appimage: warning: native Wayland is experimental and known to crash on Quick Meeting; set WEMEET_QPA_PLATFORM=xcb to use XWayland." >&2
+                  fi
+                  ;;
+          esac
 
           # --- HiDPI scaling for XWayland (selected above) ----------------
           # Only needed when running through xcb. Hyprland with

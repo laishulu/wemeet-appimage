@@ -7,7 +7,7 @@
 ## 特性
 
 - **高分屏（XWayland）**：Hyprland 开启 `xwayland:force_zero_scaling = true` 时，启动器自动读取当前聚焦显示器的 `scale` 并设置 `QT_SCREEN_SCALE_FACTORS`（覆盖 `Xft.dpi` 推导的 DPI 因子，避免叠加放大）；分数缩放使用 `PassThrough`。其他 Wayland 合成器不设置，避免二次放大。
-- **原生 Wayland**：wemeet 自带 Qt Wayland 平台插件。Wayland 会话中默认优先原生 Wayland，由合成器负责缩放；兼容 `QT_QPA_PLATFORM=wayland;xcb` 这类平台回退列表；可用 `WEMEET_QPA_PLATFORM=xcb` 强制回退 XWayland。
+- **XWayland（默认）**：Wayland 会话下默认走 XWayland（`xcb`），与官方 `wemeetapp.sh` 一致。腾讯会议的原生 Wayland 路径不可用：其 X11 辅助代码在 Wayland QPA 下会把 `QX11Info::display()` 返回的 Wayland 指针交给 Xlib，点击【快速会议】会 SIGSEGV 崩溃，因此仅保留 `WEMEET_QPA_PLATFORM=wayland` 作为实验性开关。
 - **fcitx5 输入法**：AppImage 内置 `fcitx5-qt 5.0.3` 的 Qt5 平台输入法插件与 `libFcitx5Qt5DBusAddons`，并保留/重命名旧的 fcitx4 插件；启动器按会话状态自动选择 `QT_IM_MODULE=fcitx5` 或 `fcitx`。
 - **字体**：内置 `wqy-microhei` 中文字体与独立 `fontconfig` 配置，避免宿主缺字。
 - **宿主命令隔离**：`xdg-open` 等外部打开工具通过 shim 调用宿主版本，避免 `LD_LIBRARY_PATH` / `LD_PRELOAD` 泄漏。
@@ -40,10 +40,10 @@ chmod +x result/TencentMeeting-*.AppImage
 常用覆盖：
 
 ```sh
-# 强制走 XWayland（遇到原生 Wayland 兼容问题时）
+# 默认在 Wayland 会话下走 XWayland；显式指定 xcb 等价于默认
 WEMEET_QPA_PLATFORM=xcb ./result/TencentMeeting-*.AppImage
 
-# 强制原生 Wayland（Wayland 会话中）
+# 实验性原生 Wayland（已知点击【快速会议】崩溃，仅排查用）
 WEMEET_QPA_PLATFORM=wayland ./result/TencentMeeting-*.AppImage
 
 # 仅对 XWayland 路径覆盖缩放（例如多屏/分数缩放调试）
@@ -55,7 +55,7 @@ WEMEET_UI_SCALE=off ./result/TencentMeeting-*.AppImage
 
 | 变量 | 取值 | 说明 |
 | --- | --- | --- |
-| `WEMEET_QPA_PLATFORM` | `auto`（默认）、`wayland`、`xcb` | `auto` 在 Wayland socket 可用且内置 Qt Wayland 插件存在时使用原生 Wayland，否则回退 xcb。未设置时也尊重 `QT_QPA_PLATFORM`（含 `wayland;xcb` 这类列表）。 |
+| `WEMEET_QPA_PLATFORM` | `auto`（默认）、`xcb`、`wayland` | 默认、`auto`、`xcb` 均走 XWayland（xcb）。仅显式设为 `wayland`（或 `wayland-egl`）且 Wayland socket 与内置 Qt Wayland 插件可用时才走原生 Wayland，并打印实验性警告。原生 Wayland 已知点击【快速会议】会崩溃；不再根据 `QT_QPA_PLATFORM` 推断平台。 |
 | `WEMEET_UI_SCALE` | 数字（如 `1.5`）、`auto`、`off` | 仅 XWayland（xcb）路径生效；设置非空值优先于自动检测，写入 `QT_SCREEN_SCALE_FACTORS`。`off` 只是不添加启动器缩放，Qt 仍可能按 `Xft.dpi` 自动缩放。原生 Wayland 由合成器缩放，会忽略该变量。 |
 | `QT_SCALE_FACTOR`、`QT_SCREEN_SCALE_FACTORS`、`QT_AUTO_SCREEN_SCALE_FACTOR` | — | 若已在外部设置，启动器不再自动覆盖。分数缩放下启动器会补 `QT_SCALE_FACTOR_ROUNDING_POLICY=PassThrough`。 |
 | `QT_IM_MODULE` | `fcitx5`、`fcitx`、`ibus` 等 | 显式设置（如 `ibus`）会保留；未设置时按 `XMODIFIERS` / `INPUT_METHOD` 和 fcitx5 运行状态自动选择。 |
@@ -132,12 +132,12 @@ hyprctl clients -j | python3 -c 'import json,sys; [print(c["class"], c["title"],
 
 | 模式 | 窗口逻辑尺寸 | `grim` 物理像素 | `xwayland` |
 | --- | --- | --- | --- |
-| 默认（原生 Wayland） | 377×669 | 754×1338 | `False` |
-| `WEMEET_QPA_PLATFORM=xcb`（自动 `QT_SCREEN_SCALE_FACTORS=2`） | 377×669 | 754×1338 | `True` |
+| 默认（XWayland，自动 `QT_SCREEN_SCALE_FACTORS=2`） | 377×669 | 754×1338 | `True` |
+| `WEMEET_QPA_PLATFORM=wayland`（实验性原生 Wayland） | 377×669 | 754×1338 | `False` |
 | `WEMEET_QPA_PLATFORM=xcb WEMEET_UI_SCALE=1.5` | 283×502 | 566×1004 | `True` |
 | 修复前：`xcb` + `Xft.dpi: 192` + `QT_SCALE_FACTOR=2` | 754×1084（被屏幕限制） | 1508×2168 | `True` |
 
-两种正常模式显示尺寸一致且文字清晰；修复前因 `QT_SCALE_FACTOR` 与 `Xft.dpi` 推导的因子相乘，窗口宽高变为 2 倍（4x 缩放）。`WEMEET_UI_SCALE=off` 只是不添加启动器缩放：在 `Xft.dpi: 192` 下 Qt 仍会按 DPI 自动 2x；未设置 `Xft.dpi` 的对照中 off 为 1x（188×334 / 376×668）。以上为登录界面实测，会议内网页/视频内容仍需实际会议验收。
+两种正常模式显示尺寸一致且文字清晰；修复前因 `QT_SCALE_FACTOR` 与 `Xft.dpi` 推导的因子相乘，窗口宽高变为 2 倍（4x 缩放）。`WEMEET_UI_SCALE=off` 只是不添加启动器缩放：在 `Xft.dpi: 192` 下 Qt 仍会按 DPI 自动 2x；未设置 `Xft.dpi` 的对照中 off 为 1x（188×334 / 376×668）。以上为登录界面实测；默认 XWayland 路径下【快速会议】已实测正常，会议内网页/视频内容仍需实际会议验收。原生 Wayland 为实验性路径，点击【快速会议】会崩溃（见 [docs/hidpi-fcitx5.md](docs/hidpi-fcitx5.md) 第 2.1 节）。
 
 更多细节（根因、完整脚本、插件打包、key 冲突、工具链速查、已知限制与迁移清单）见 [docs/hidpi-fcitx5.md](docs/hidpi-fcitx5.md)。
 
@@ -152,9 +152,9 @@ hyprctl clients -j | python3 -c 'import json,sys; [print(c["class"], c["title"],
 
 ## 已知限制
 
-- 多显示器混合缩放下，XWayland 路径使用启动时聚焦显示器的 scale，并按监视器数量重复写入 `QT_SCREEN_SCALE_FACTORS`；不同 scale 的显示器不会各自适配。原生 Wayland 无此限制。
+- 多显示器混合缩放下，XWayland 路径使用启动时聚焦显示器的 scale，并按监视器数量重复写入 `QT_SCREEN_SCALE_FACTORS`；不同 scale 的显示器不会各自适配。
 - `Xft.dpi` 与 `QT_SCALE_FACTOR` 会叠加（如 192 + 2 = 4x）；启动器已改用屏幕因子避免；如果你在外部手动设置了 `QT_SCALE_FACTOR`，启动器会尊重它，此时不要再同时依赖 `Xft.dpi`。
-- 原生 Wayland 尚需按实际会议功能验证（屏幕共享 Portal、音视频等）；遇到问题可用 `WEMEET_QPA_PLATFORM=xcb` 回退。
+- 原生 Wayland 为实验性路径：wemeet 的 X11 辅助函数（如 `x_utils::SetWindowInputFocus`）在 Wayland QPA 下会把 `QX11Info::display()` 返回的 Wayland 指针传给 Xlib，点击【快速会议】会 SIGSEGV；因此默认使用 XWayland，官方 `wemeetapp.sh` 同样在 Wayland 会话下强制 xcb。
 - 原生 Wayland 下输入法仍依赖打包的 Qt 插件（原因见上）。
 - 真实中文输入和会议功能需人工验收。
 

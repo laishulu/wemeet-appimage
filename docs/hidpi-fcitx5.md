@@ -2,7 +2,7 @@
 
 以 **wemeet-appimage**（腾讯会议 Linux 版 3.26.10.401）为实例整理，适用于只带 X11 平台插件、或把 XWayland 作为兜底的 Qt / CEF / QtWebEngine AppImage 应用。核心原则：
 
-> **不改闭源程序本身，修复放在启动器（AppRun）和打包层；先判断缩放和输入法分别归谁负责，再决定是走原生 Wayland 还是 XWayland。**
+> **不改闭源程序本身，修复放在启动器（AppRun）和打包层；先确认应用是否真的支持原生 Wayland（wemeet 不支持，内部 X11 代码在 Wayland QPA 下会崩溃），再判断缩放和输入法分别归谁负责。**
 
 本文对应本仓库 [flake.nix](../flake.nix) 中的实现。迁移到其他项目时，把 `WEMEET_*` 换成自己的应用名即可。
 
@@ -10,11 +10,11 @@
 
 | 问题 | 结论 |
 | --- | --- |
-| 4K 屏界面/文字特别小 | 通常是应用以 1x 渲染，不是“分辨率没设对”。Hyprland `xwayland:force_zero_scaling = true` 时合成器不缩放 XWayland 窗口，需要在应用侧缩放（推荐 `QT_SCREEN_SCALE_FACTORS`，或让 `Xft.dpi` 触发 Qt 的 DPI 缩放），或改走原生 Wayland 让合成器缩放。注意不要同时启用两套应用侧缩放。 |
+| 4K 屏界面/文字特别小 | 通常是应用以 1x 渲染，不是“分辨率没设对”。Hyprland `xwayland:force_zero_scaling = true` 时合成器不缩放 XWayland 窗口，需要在应用侧缩放（推荐 `QT_SCREEN_SCALE_FACTORS`，或让 `Xft.dpi` 触发 Qt 的 DPI 缩放）。wemeet 默认走 XWayland；原生 Wayland 路径会崩溃，不推荐。注意不要同时启用两套应用侧缩放。 |
 | 设置 `Xft.dpi` 后界面反而过大 | **叠加缩放**：应用启用了 Qt 高 DPI，Qt 会按 `Xft.dpi/96` 推导一个缩放因子（如 192 → 2x）；若再设置 `QT_SCALE_FACTOR=2`，Qt 会把两者相乘（2×2=4x）。应使用 `QT_SCREEN_SCALE_FACTORS`（覆盖 DPI 推导的因子），或只保留其中一种缩放来源。 |
 | fcitx5 在外层浏览器/终端能用，wemeet 里不能 | XWayland 下的 Qt5 应用只认 Qt 平台输入法插件；原生 Wayland 文本输入协议不一定被 Qt 5.15 支持。需要让应用加载 fcitx5 的 Qt 插件，并设置 `QT_IM_MODULE=fcitx5`。 |
 | AppImage 只读、应用自带 Qt | 不能运行时往 AppDir 写插件；必须构建时打包插件及其依赖库，并修 RPATH。 |
-| 能否直接用原生 Wayland | 可以。wemeet 自带 `libqwayland-generic.so`、`libQt5WaylandClient.so.5`，程序内部在 Wayland 会话下会主动设 `QT_QPA_PLATFORM=wayland`。默认优先原生 Wayland，失败时可用 `WEMEET_QPA_PLATFORM=xcb` 强制回退。 |
+| 能否直接用原生 Wayland | **不可用（仅实验）**。wemeet 虽然自带 `libqwayland-generic.so`、`libQt5WaylandClient.so.5`，但其 X11 辅助代码在 Wayland QPA 下会无条件调用 `QX11Info::display()` 并把返回的 Wayland 指针交给 Xlib，点击【快速会议】即 SIGSEGV 崩溃。官方 `wemeetapp.sh` 在 Wayland 会话下强制 xcb；本启动器默认同样走 XWayland，仅保留 `WEMEET_QPA_PLATFORM=wayland` 作为实验开关。 |
 | 原生 Wayland 下还要 fcitx 插件吗 | 对 wemeet 这类 Qt 5.15.8 应用仍然要。Qt 5.15.8 的 Wayland 客户端只支持 `zwp_text_input_v2`，而 Hyprland 提供的是 v1/v3；插件仍通过 D-Bus 工作。 |
 
 ## 1. 案例环境
@@ -45,11 +45,13 @@ wemeet 打包了完整的 Qt Wayland 插件，且反汇编可见 `WeMeet::InitPl
 - 要**用原生 Wayland**：保留 `WAYLAND_DISPLAY` / `XDG_SESSION_TYPE=wayland`，并让 `QT_QPA_PLATFORM=wayland`。
 - 要**强制 XWayland**：只设 `QT_QPA_PLATFORM=xcb` 没用，应用会覆盖它；必须 `unset WAYLAND_DISPLAY` 且 `export XDG_SESSION_TYPE=x11`，让应用自己的检测失败。
 
+**为什么 wemeet 默认使用 XWayland（重要）**：`libui_framework.so` / `libwemeet_migration.so` 里的 X11 辅助函数（如 `x_utils::SetWindowInputFocus()`）会无条件调用 `QX11Info::display()`，再把返回值传给 `XSetInputFocus` / `XInternAtom` / `XSendEvent` 等 Xlib。原生 Wayland 的 QPA 下 `QX11Info::display()` 通过 `platformNativeInterface()->nativeResourceForIntegration("display")` 返回 Wayland 的 display 指针，并非 `Display*`；传给 Xlib 后访问非法字段导致段错误。实测日志（gdb 回溯）：点击【快速会议】→ `ApplicationView::OnBringInMeetingToTop` → `WMQtUiUtil::ShowWindow` → `x_utils::SetWindowInputFocus` → `QX11Info::display()` → `XSetInputFocus` → `_XFlush` 崩溃（`libX11.so.6` SIGSEGV）；同一构建改用 `WEMEET_QPA_PLATFORM=xcb` 后点击【快速会议】正常。官方 `wemeetapp.sh` 因此在 Wayland 会话下强制 xcb，本启动器沿用该默认行为。
+
 ### 2.2 缩放归谁负责
 
 | 环境 | XWayland 窗口由谁缩放 | 启动器应做什么 |
 | --- | --- | --- |
-| 原生 Wayland（推荐先尝试） | 合成器按输出 scale 缩放 | 不额外设置缩放变量；只需正确设置平台 |
+| 原生 Wayland（仅实验；wemeet 默认不使用） | 合成器按输出 scale 缩放 | 不额外设置缩放变量；只需正确设置平台 |
 | Hyprland + `force_zero_scaling = true` 且被迫走 xcb | 合成器不缩放 | 读取聚焦显示器 scale，设置 `QT_SCREEN_SCALE_FACTORS`（覆盖 `Xft.dpi` 推导的因子，避免与 `QT_SCALE_FACTOR` 相乘） |
 | Hyprland + `force_zero_scaling = false` 且走 xcb | Hyprland 缩放 | 不要设置，否则双重放大 |
 | 常见 GNOME / KDE / Sway Wayland 下走 xcb | 合成器一般会缩放 | 不要设置，先实测 |
@@ -57,12 +59,11 @@ wemeet 打包了完整的 Qt Wayland 插件，且反汇编可见 `WeMeet::InitPl
 
 ### 2.3 平台选择实现
 
-wemeet 的 `AppRun` 新增 `WEMEET_QPA_PLATFORM`（同时尊重 `QT_QPA_PLATFORM`，包括 `wayland;xcb` 这类 Qt 平台回退列表）：
+wemeet 的 `AppRun` 提供 `WEMEET_QPA_PLATFORM`；默认与官方 `wemeetapp.sh` 一致走 XWayland（xcb），不再根据 `QT_QPA_PLATFORM`（包括 `wayland;xcb` 这类列表）自动选择原生 Wayland：
 
 ```sh
-# auto（默认）：在 Wayland 会话中优先原生 Wayland
-# wayland：强制原生 Wayland
-# xcb：强制 XWayland
+# auto（默认）/ xcb：走 XWayland（默认）
+# wayland：实验性原生 Wayland（已知【快速会议】崩溃）
 wemeet_wayland_available() {
     [ -n "${WAYLAND_DISPLAY:-}" ] || return 1
     [ -n "${XDG_RUNTIME_DIR:-}" ] || return 1
@@ -76,28 +77,15 @@ wemeet_wayland_available() {
     [ -f "$WEMEET_OPT/lib/libQt5WaylandClient.so.5" ] || return 1
 }
 
-if [ -n "${WEMEET_QPA_PLATFORM:-}" ]; then
-    case "$WEMEET_QPA_PLATFORM" in
-        wayland|wayland-egl) platform=wayland ;;
-        xcb|x11|xcb-egl)     platform=xcb ;;
-        auto|"")
-            if wemeet_wayland_available; then platform=wayland; else platform=xcb; fi
-            ;;
-        *) platform=xcb ;;
-    esac
-else
-    case "${QT_QPA_PLATFORM:-auto}" in
-        *wayland*)
-            # 兼容 "wayland;xcb" 这类回退列表：优先尝试原生 Wayland
-            if wemeet_wayland_available; then platform=wayland; else platform=xcb; fi
-            ;;
-        xcb|x11|xcb-egl|*xcb*|*x11*) platform=xcb ;;
-        ""|auto)
-            if wemeet_wayland_available; then platform=wayland; else platform=xcb; fi
-            ;;
-        *) platform=xcb ;;
-    esac
-fi
+platform=xcb
+case "${WEMEET_QPA_PLATFORM:-}" in
+    wayland|wayland-egl)
+        if wemeet_wayland_available; then
+            platform=wayland
+            echo "wemeet-appimage: warning: native Wayland is experimental and known to crash on Quick Meeting; set WEMEET_QPA_PLATFORM=xcb to use XWayland." >&2
+        fi
+        ;;
+esac
 
 if [ "$platform" = "wayland" ]; then
     export XDG_SESSION_TYPE=wayland
@@ -113,9 +101,9 @@ fi
 
 要点：
 
-- `auto` 检查的是**真实的 Wayland socket 是否存在**，而不是只看环境变量，避免在 X11 会话里误判。
-- 检查内置插件是否存在，避免把没有 Qt Wayland 插件的应用错误地切到 Wayland。
-- 不要把 `QT_QPA_PLATFORM` 简单当作单值比较：NixOS / Hyprland 等会话常导出 `QT_QPA_PLATFORM=wayland;xcb`，只匹配 `wayland` 会让默认路径意外落到 xcb。
+- 默认永远走 xcb；Wayland 会话下必须清掉 `WAYLAND_DISPLAY` 并设置 `XDG_SESSION_TYPE=x11`，否则 wemeet 的 `InitPlatformEnv()` 会把 `QT_QPA_PLATFORM` 覆盖回 `wayland`。
+- NixOS / Hyprland 等会话常导出 `QT_QPA_PLATFORM=wayland;xcb`；由于 wemeet 原生 Wayland 会崩溃且进程内没有回退，启动器不再据此选择 Wayland。
+- 只有显式设置 `WEMEET_QPA_PLATFORM=wayland`（或 `wayland-egl`）、真实 Wayland socket 存在且内置 Qt Wayland 插件存在时才启用原生 Wayland，并打印实验性警告。
 - `WEMEET_XWAYLAND=1` 与官方 `wemeetapp.sh` 的约定一致；wemeet 的 `screen_share` 模块会读取它来区分 X11 截屏和 Wayland Portal 截屏。
 - 原生 Wayland 下不要额外设置 `QT_SCALE_FACTOR` / `QT_SCREEN_SCALE_FACTORS`；`WEMEET_UI_SCALE` 只作为 XWayland 缩放覆盖入口。
 
@@ -255,14 +243,15 @@ hyprctl clients -j | python3 -c 'import json,sys; [print(c["class"], c["size"], 
 
 本案例在真实 Hyprland 0.57.2 会话（eDP-1，`scale: 2`，`force_zero_scaling=true`，X 资源 `Xft.dpi: 192`）中的实测：
 
-- 默认（会话导出 `QT_QPA_PLATFORM=wayland;xcb`）→ 原生 Wayland：登录窗口 `xwayland=False`，逻辑尺寸 377×669，`grim` 截图为 754×1338 物理像素，文字清晰；启动器环境不含缩放变量。
-- `WEMEET_QPA_PLATFORM=xcb`（自动检测到 `scale: 2`，设置 `QT_SCREEN_SCALE_FACTORS=2`，不设置 `QT_SCALE_FACTOR`）→ 窗口 `xwayland=True`，逻辑尺寸同样是 377×669，截图为 754×1338 物理像素，与原生 Wayland 视觉一致；环境含 `WEMEET_XWAYLAND=1`、`QT_IM_MODULE=fcitx5`。
+- 默认（会话导出 `QT_QPA_PLATFORM=wayland;xcb`）→ XWayland（xcb）：登录窗口 `xwayland=True`，逻辑尺寸 377×669，`grim` 截图为 754×1338 物理像素，文字清晰；自动检测到 `scale: 2`，设置 `QT_SCREEN_SCALE_FACTORS=2`，不设置 `QT_SCALE_FACTOR`；环境含 `WEMEET_XWAYLAND=1`、`QT_IM_MODULE=fcitx5`。
+- `WEMEET_QPA_PLATFORM=wayland`（实验性）→ 原生 Wayland：登录窗口 `xwayland=False`，逻辑尺寸同为 377×669，截图为 754×1338 物理像素；但点击【快速会议】会 SIGSEGV（见 2.1 节）。
+- `WEMEET_QPA_PLATFORM=xcb`（显式指定，等价于默认）→ 同上 XWayland 行为。
 - `WEMEET_QPA_PLATFORM=xcb WEMEET_UI_SCALE=1.5` → 逻辑尺寸 283×502，截图为 566×1004 物理像素，符合 1.5x 覆盖。
 - 修复前行为（同一会话，`Xft.dpi: 192` 且启动器设置 `QT_SCALE_FACTOR=2`）→ 窗口逻辑尺寸被限制到 754×1084，截图为 1508×2168 物理像素，即 2×2=4x 的叠加放大；改用屏幕因子后恢复为 377×669 / 754×1338。
 - `WEMEET_UI_SCALE=off` 且 `Xft.dpi: 192` 时仍为 2x（Qt 自己的 DPI 缩放）；在未设置 `Xft.dpi` 的对照中，off 为 1x（188×334 逻辑 / 376×668 物理），说明启动器只在需要时添加缩放、不会覆盖 Qt 的 DPI 行为。
 - 在 Xvfb（未设置 `Xft.dpi`）下用 mock Hyprland scale=2 验证：`QT_SCREEN_SCALE_FACTORS=2` 同样得到 754×1338 物理像素；并确认 `libqxcb.so` 与 fcitx5 插件正常加载。
 
-以上为登录界面的实测；会议中的网页/视频内容（QtWebEngine）仍需按实际会议场景人工验收。
+以上为登录界面的实测；默认 XWayland 路径下【快速会议】已人工验证正常，会议中的网页/视频内容（QtWebEngine）仍需按实际会议场景人工验收。
 
 ## 4. fcitx5 输入法
 
@@ -512,13 +501,13 @@ tr '\0' '\n' < "/proc/$pid/environ" | grep FCITX_X11_USE_CLIENT_SIDE_UI
 5. **Qt 主版本匹配**：Qt5 只能加载 Qt5 插件，Qt6 只能加载 Qt6 插件；同一主版本内次版本有兼容检查（如 5.15.2 构建的插件可被 5.15.18 运行时加载，反之不保证）。
 6. **旧窗口尺寸**：从 1x 切换缩放后，旧配置可能保存了超大逻辑窗口尺寸，第一次调整/最大化即可。
 7. **pgrep 与容器/沙箱**：在 PID namespace 隔离的环境里，`pgrep` 可能看不到宿主会话的 fcitx5，从而误判未运行；这不是普通桌面会话的问题，测试时注意。
-8. **Wayland 会议功能**：原生 Wayland 下窗口和输入法可以工作，但屏幕共享（Portal/PipeWire）、音视频采集等仍要按应用单独验证；可先用 `WEMEET_QPA_PLATFORM=xcb` 回退。
+8. **原生 Wayland 不可用**：原生 Wayland 下窗口和输入法虽然可以初始化，但 wemeet 内部的 X11 辅助代码会误用 `QX11Info::display()`，点击【快速会议】等操作会 SIGSEGV；官方 `wemeetapp.sh` 在 Wayland 会话下强制 xcb。默认使用 XWayland，`WEMEET_QPA_PLATFORM=wayland` 仅作实验开关。
 9. **原生 Wayland 的输入法依赖**：Qt 5.15 应用在 Hyprland 上不能靠 text-input v3，必须使用 Qt 插件；不要因为切到 Wayland 就把输入法插件删掉。
 10. **`Xft.dpi` 与 `QT_SCALE_FACTOR` 叠加**：应用启用 Qt 高 DPI 后，`Xft.dpi: 192` 会提供 2x 的 DPI 因子；再设 `QT_SCALE_FACTOR=2` 会得到 4x。用 `QT_SCREEN_SCALE_FACTORS` 覆盖 DPI 因子，或只保留一种缩放来源。
 
 ## 7. 迁移检查清单
 
-1. 先确认是否可走原生 Wayland：`ls plugins/platforms/`、应用二进制里是否强制 xcb、会话变量；原生 Wayland 下由合成器负责缩放。
+1. 先确认应用是否真的支持原生 Wayland：`ls plugins/platforms/` 只能证明有插件，还要检查 X11 辅助代码在 Wayland QPA 下是否安全。wemeet 不支持（点击【快速会议】崩溃），官方 `wemeetapp.sh` 在 Wayland 会话下强制 xcb；本启动器默认同样走 XWayland，原生 Wayland 只保留显式实验开关。
 2. 若走 XWayland：确认合成器是否缩放 XWayland（Hyprland 查 `xwayland:force_zero_scaling`），只在“不缩放”时设置应用侧缩放因子（优先 `QT_SCREEN_SCALE_FACTORS`）。
 3. 检查应用进程实际环境变量，而不是终端环境；注意 `qputenv` / `qunsetenv`。
 4. 输入法：确认 fcitx5 是否运行、会话变量、`QT_IM_MODULE` 是否为应用实际设置。
