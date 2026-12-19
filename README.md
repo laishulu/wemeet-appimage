@@ -37,6 +37,20 @@ chmod +x result/TencentMeeting-*.AppImage
 ./result/TencentMeeting-*.AppImage
 ```
 
+### 通过 AM 安装
+
+[AM](https://github.com/ivan-hc/AM)（Application Manager）官方仓库已收录本项目（应用名 `wemeet`）：
+
+```sh
+# 用户级安装（无需 root，AM 首次使用 --user 时会询问安装目录）
+am -i --user wemeet
+
+# 系统级安装（需要 root 权限）
+am -i wemeet
+```
+
+若只安装了 AppMan（AM 的纯用户级版本），把命令中的 `am` 换成 `appman` 并去掉 `--user` 即可。安装后可用 `am -f` 查看已安装程序、`am -u` 更新、`am -r wemeet` 卸载。
+
 常用覆盖：
 
 ```sh
