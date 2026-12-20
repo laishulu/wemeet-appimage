@@ -189,6 +189,13 @@
           substituteInPlace AppDir/usr/share/applications/wemeetapp.desktop \
             --replace-fail "/opt/wemeet/wemeetapp.sh" "wemeet" \
             --replace-fail "/opt/wemeet/wemeet.svg" "wemeet"
+          # The upstream desktop file may omit StartupWMClass; without it
+          # desktops cannot associate the running wemeet window with its icon.
+          if ! grep -q '^StartupWMClass=' AppDir/usr/share/applications/wemeetapp.desktop; then
+            [ -z "$(tail -c 1 AppDir/usr/share/applications/wemeetapp.desktop)" ] || \
+              printf '\n' >> AppDir/usr/share/applications/wemeetapp.desktop
+            printf 'StartupWMClass=wemeet\n' >> AppDir/usr/share/applications/wemeetapp.desktop
+          fi
 
           cp -p AppDir/usr/share/applications/wemeetapp.desktop AppDir/wemeetapp.desktop
           # Keep the root icon and .DirIcon as regular files, not symlinks.
